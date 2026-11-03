@@ -43,7 +43,16 @@ docker run --rm resilience-gis:local --preflight-only
 
 위 검사는 [GitHub Actions 실행 41682231260](https://github.com/anscjf/resilience-gis-public/actions/runs/41682231260), 커밋 [`a1f98d5fd8f9d193e0e402e07ed096c30d19742a`](https://github.com/anscjf/resilience-gis-public/commit/a1f98d5fd8f9d193e0e402e07ed096c30d19742a)에서 모두 통과했습니다. 종료 직전 `docker stats`의 메모리 사용량은 308.3MiB였으며, 이는 해당 시점의 값으로 최대 사용량(peak)을 측정한 결과가 아닙니다.
 
-CI는 공개 서버를 제공하거나 터널을 열지 않습니다. Render의 공개 서비스 생성·실제 서비스 URL·외부 접속은 아직 검증하지 않았습니다.
+CI는 공개 서버를 제공하거나 터널을 열지 않습니다. 별도로 생성한 Render 공개 서비스는 **https://resilience-gis-free.onrender.com/** 이며, 2026-11-04 다음 항목을 외부 HTTPS 연결과 실제 브라우저에서 확인했습니다.
+
+- 루트 화면 HTTP 200, `/api/health`의 `status=ok`·`engine_error=null`, `/api/bootstrap`의 기본 공간자료 반환
+- 동작구 후보 28개의 지도·표 표시, 기본 거점 1개 선정, 거점 2개 재분석과 화면 반영
+- 춘천 저장 영역 전환과 거점 2개 선정
+- 동작구 결과 JSON 다운로드와 선택된 거점 2개 포함 여부
+- 수원시 전국 지역 검색 결과 반환
+- 실행 중 브라우저 JavaScript 오류 및 실패한 자체 서버 요청 없음
+
+이는 위 개별 작동 예시에 대한 확인이며, 전국 모든 지역의 신규 GIS 수집·동시 사용자 부하·최대 메모리 사용량까지 검증한 결과는 아닙니다.
 
 ## 자료 저장과 외부 연결
 

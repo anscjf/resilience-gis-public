@@ -8,7 +8,9 @@
 
 Render에 GitHub로 로그인한 뒤 이 비공개 저장소의 접근을 허용하고 `render.yaml`을 적용합니다. 설정은 Docker Web Service와 **Free** 플랜을 명시합니다. 생성 화면에서도 Free를 확인합니다.
 
-Render가 실제 `onrender.com` 주소와 Live 상태를 반환하기 전까지 배포가 완료된 것은 아닙니다. 공개 URL은 여기에서 임의로 지정하지 않습니다.
+공개 서비스: **https://resilience-gis-free.onrender.com/**
+
+2026-11-04 공개 HTTPS 주소에서 실제 브라우저로 지도 표시, 동작구 기본 거점 선정과 거점 2개 재분석, 춘천 저장 영역 전환, 결과 JSON 다운로드를 확인했습니다. 전국 지역 검색은 수원시 검색 결과 응답까지 확인했습니다. `/api/health`는 `status=ok`, `engine_error=null`을 반환했습니다. 신규 지역 전체 자료 수집이나 동시 사용자 부하까지 검증한 결과는 아닙니다.
 
 무료 인스턴스는 비활동 시 중지될 수 있어 첫 접속에 준비 시간이 걸립니다. 원래 포함된 지역 자료는 재시작 후에도 이미지에서 복원되며 새 지역 수집 캐시는 재시작 때 사라질 수 있습니다.
 
@@ -16,7 +18,7 @@ Render가 실제 `onrender.com` 주소와 Live 상태를 반환하기 전까지 
 
 Python 3.12 Docker 이미지로 실행합니다. 서버는 `0.0.0.0:$PORT`에 바인딩하고 GIS 엔진이 준비된 뒤 포트를 엽니다. 상세 내용은 [README_DEPLOY.md](README_DEPLOY.md)를 참고하세요.
 
-GitHub Actions는 Linux 이미지를 빌드하고 512MB·0.1CPU 제한 아래에서 기본 분석과 동작구·춘천·부산 초량 저장 영역의 전환을 검증합니다. 실제 통과 여부는 이 저장소의 Actions 결과를 확인해야 합니다.
+GitHub Actions는 Linux 이미지를 빌드하고 512MiB·0.1CPU 제한 아래에서 기본 분석과 동작구·춘천·부산 초량 저장 영역의 전환을 검증합니다. [실행 41682231260](https://github.com/anscjf/resilience-gis-public/actions/runs/41682231260)이 통과했습니다.
 
 ## 자료
 
