@@ -181,6 +181,7 @@ class PlanningService:
         threshold = float(payload.get('threshold_min', 10) if mode == 'time' else payload.get('radius_m', 500))
         matrix = network['time' if mode == 'time' else 'distance']
         transit_mode = payload.get('transit_mode', 'rail')
+        transit_times = network['transit_times' if transit_mode == 'combined' else 'rail_times']
         gap_label = '역 500m 면적공백'
         if transit_mode == 'combined':
             available = bool(support.get('availability', {}).get('bus_stops', {}).get('available'))
@@ -226,7 +227,7 @@ class PlanningService:
                         covered_sample_points=int(inside.sum()), covered_sample_count=int(inside.sum()),
                         mean_covered_time_min=_finite(times.mean()) if len(times) else None)
             item.setdefault('metrics', {}).update(
-                nearest_transit_time_min=_finite(network['transit_times'].get(candidate['node_id'])),
+                nearest_transit_time_min=_finite(transit_times.get(candidate['node_id'])),
                 nearest_heat_shelter_time_min=_finite(network['heat_times'].get(candidate['node_id'])),
                 nearest_cold_shelter_time_min=_finite(network['cold_times'].get(candidate['node_id'])),
                 covered_sample_points=item['covered_sample_points'], mean_covered_time_min=item['mean_covered_time_min'])
@@ -244,7 +245,7 @@ class PlanningService:
             properties = {'id': demand['id'], 'name': demand.get('name'), 'covered': bool(covered[i]),
                           'candidate_id': candidate['id'] if path else None, 'travel_time_min': time_min,
                           'network_distance_m': distance_m, 'population': None,
-                          'transit_time_min': _finite(network['transit_times'].get(demand['node_id']))}
+                          'transit_time_min': _finite(transit_times.get(demand['node_id']))}
             origin_features.append({'type': 'Feature', 'geometry': {'type': 'Point',
                 'coordinates': [demand['lon'], demand['lat']]}, 'properties': properties})
             if covered[i] and path:
@@ -272,6 +273,7 @@ class PlanningService:
                       'algorithm': 'exact', 'requested_algorithm': payload.get('algorithm', 'exact')}
         assumptions = list(network['metadata'].get('assumptions', [])) + [
             '시설 접근시간은 표본 도로노드에서 시설 대표좌표의 최근접 보행노드까지 계산한다(스냅 200m 이내).',
+            '시설 대표좌표와 스냅된 도로노드 사이의 접속시간은 포함하지 않으므로 실제 출입구까지의 도착시간이 아니다.',
             '버스·쉼터 위치는 공개 자료의 지정 위치이며 실제 운행 간격·잔여좌석·당일 개방 및 이용자격을 보장하지 않는다.',
             '쉼터 최근접 시간은 지정 위치까지의 거리 참고이며 누구나 입실할 수 있는 보호권역으로 해석하지 않는다.',
             '도달률의 분모는 주거도로 출발 표본점이며 실제 주민 수나 인구 도달률이 아니다.',
@@ -301,6 +303,7 @@ class PlanningService:
                 'reach_threshold': threshold, 'condition': payload.get('condition', 'normal'),
                 'mobility': payload.get('mobility', 'standard'), 'settings': network['metadata'].get('settings', self._settings(payload)),
                 'transit_mode': transit_mode, 'access_gap_definition': gap_label,
+                'facility_reference': 'nearest_graph_node_within_200m_without_connector_time',
                 'formula': '표본별 가장 가까운 선정 거점에 한 번 배분한 도달편익과 거점 적합도의 가중합',
                 'sampling': '주거도로 노드의 공간분산 출발 표본, 기본 가중치 1; 개인·가구 인구배분 없음',
                 'model_reference': network['metadata'].get('method', {}),
