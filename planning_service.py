@@ -82,7 +82,7 @@ class PlanningService:
                               and payload.get('mobility', 'standard') == 'standard' else graph)
             demands, candidates = raw['demand_points'], raw['candidates']
             time_rows, distance_rows, time_paths = [], [], {}
-            distance_shortest_rows, distance_paths = [], {}
+            distance_shortest_rows, distance_path_time_rows, distance_paths = [], [], {}
             for demand in demands:
                 source = demand['node_id']
                 if source not in graph:
@@ -90,18 +90,22 @@ class PlanningService:
                 else:
                     times, paths = nx.single_source_dijkstra(graph, source, weight='time_min')
                     distances, short_paths = nx.single_source_dijkstra(distance_graph, source, weight='length_m')
-                tr, dr, sr = [], [], []
+                tr, dr, sr, str_ = [], [], [], []
                 for candidate in candidates:
                     target = candidate['node_id']
                     path = paths.get(target)
                     tr.append(times.get(target, math.inf))
                     dr.append(sum(graph[u][v]['length_m'] for u, v in zip(path, path[1:])) if path else math.inf)
                     sr.append(distances.get(target, math.inf))
+                    short = short_paths.get(target)
+                    str_.append(sum(graph[u][v]['time_min'] for u, v in zip(short, short[1:]))
+                                if short and all(graph.has_edge(u, v) for u, v in zip(short, short[1:])) else math.inf)
                     if path:
                         time_paths[(demand['id'], candidate['id'])] = path
                     if target in short_paths:
                         distance_paths[(demand['id'], candidate['id'])] = short_paths[target]
                 time_rows.append(tr); distance_rows.append(dr); distance_shortest_rows.append(sr)
+                distance_path_time_rows.append(str_)
             # Snap facilities only within the obtained graph. A point coordinate
             # does not establish a building entrance or an accessible platform.
             nodes = list(graph)
@@ -134,6 +138,7 @@ class PlanningService:
                       'time': np.asarray(time_rows, dtype=float),
                       'time_path_distance': np.asarray(distance_rows, dtype=float),
                       'distance': np.asarray(distance_shortest_rows, dtype=float),
+                      'distance_path_time': np.asarray(distance_path_time_rows, dtype=float),
                       'time_paths': time_paths, 'distance_paths': distance_paths,
                       'transit_times': transit_times, 'rail_times': rail_times,
                       'heat_times': heat_times, 'cold_times': cold_times,
@@ -222,9 +227,11 @@ class PlanningService:
         all_candidates = []
         for j, candidate in enumerate(candidates):
             item = deepcopy(candidate); inside = matrix[:, j] <= threshold
-            times = network['time'][:, j][inside]
+            times = network['time' if mode == 'time' else 'distance_path_time'][:, j][inside]
+            times = times[np.isfinite(times)]
             item.update(single_score=round(100 * float(single_scores[j]), 6), single_rank=ranks[j], rank=ranks[j],
                         covered_sample_points=int(inside.sum()), covered_sample_count=int(inside.sum()),
+                        timed_covered_sample_points=len(times),
                         mean_covered_time_min=_finite(times.mean()) if len(times) else None)
             item.setdefault('metrics', {}).update(
                 nearest_transit_time_min=_finite(transit_times.get(candidate['node_id'])),

@@ -61,6 +61,13 @@ class PlanningAPIContractTests(unittest.TestCase):
                        {'wheelchair_max_slope_deg': 90}, {'transit_mode': 'fake'}):
             self.assertEqual(self.client.post('/api/optimize', json={**self.payload, **values}).status_code, 422)
 
+    def test_distance_candidate_and_assignment_use_the_same_path_time(self):
+        result = self.client.post('/api/optimize', json={**self.payload, 'hub_count': 1,
+                                  'travel_mode': 'distance'}).json()
+        selected = result['selected'][0]
+        self.assertAlmostEqual(selected['mean_covered_time_min'], result['coverage_metrics']['mean_covered_time_min'])
+        self.assertEqual(selected['timed_covered_sample_points'], result['coverage_metrics']['timed_covered_sample_points'])
+
     def test_export_preserves_new_conditions_quality_and_sources(self):
         response = self.client.post('/api/export/geojson', json={**self.payload, 'condition': 'heat'})
         self.assertEqual(response.status_code, 200)

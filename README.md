@@ -34,4 +34,4 @@ OpenStreetMap(ODbL), 서울시 역사마스터, KOSIS·서울시 사회통계, �
 
 `조건 비교`는 같은 후보·출발 표본에서 기후별 재선정 결과와 5개 평가 비중을 비교합니다. 28개 후보 중 3개는 3,276개 조합을 모두 평가합니다. 최대커버링 관점을 참고한 복합가중 모형이며, 점수는 서로 다른 가중치 행 간 개선율로 비교하지 않습니다. 도달률은 24개 시연용 출발 표본의 비율이며 인구 비율이 아닙니다.
 
-추가 API는 `GET /api/support/{area_id}`, `POST /api/planning/compare`입니다. `/api/optimize`와 GeoJSON 내보내기는 기존 주소에서 새 조건을 함께 받습니다. 새 기능의 로컬 단위·API 테스트를 포함하여 `python -m unittest discover -s tests -v` 59개를 통과했습니다. 실제 브라우저에서도 기후별 10·9·8개 도달 표본, 비교표와 CSV·SVG·PNG 저장을 확인했습니다.
+추가 API는 `GET /api/support/{area_id}`, `POST /api/planning/compare`입니다. `/api/optimize`와 GeoJSON 내보내기는 기존 주소에서 새 조건을 함께 받습니다. 새 기능의 로컬 단위·API 테스트를 포함하여 `python -m unittest discover -s tests -v` 60개를 통과했습니다. 실제 브라우저에서도 기후별 10·9·8개 도달 표본, 비교표와 CSV·SVG·PNG 저장을 확인했습니다.

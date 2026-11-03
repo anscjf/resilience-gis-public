@@ -138,7 +138,7 @@ class OptimizeRequest(BaseModel):
     wheelchair_speed_mps: float = Field(.85, gt=0, le=2)
     wheelchair_max_slope_deg: float | None = Field(None, gt=0, lt=90)
     ice_restriction: Literal['none', 'steep', 'north_facing_steep'] = 'north_facing_steep'
-    ice_slope_threshold_deg: float = Field(10, ge=0, lt=90)
+    ice_slope_threshold_deg: float = Field(10, gt=0, lt=90)
     ice_north_halfwidth_deg: float = Field(45, ge=0, le=180)
     ice_missing_aspect_policy: Literal['retain', 'exclude'] = 'retain'
     max_abs_grade: float | None = Field(None, gt=0)
