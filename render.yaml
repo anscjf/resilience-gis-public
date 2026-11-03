@@ -6,4 +6,4 @@ services:
     dockerfilePath: ./Dockerfile
     dockerContext: .
     healthCheckPath: /api/health
-    autoDeployTrigger: "off"
+    autoDeployTrigger: checksPass

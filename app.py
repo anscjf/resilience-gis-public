@@ -27,6 +27,16 @@ _engine_lock = threading.RLock()
 _startup_error: str | None = None
 _started_at = time.time()
 _area_service: Any = None
+_planning_service: Any = None
+
+
+def planning():
+    global _planning_service
+    with _engine_lock:
+        if _planning_service is None:
+            from planning_service import PlanningService
+            _planning_service = PlanningService()
+        return _planning_service
 
 
 def areas():
@@ -83,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.0.0",
+    version="3.1.0",
     description="실제 공개 공간자료와 명시적인 탐색 목적함수를 사용하는 로컬 연구용 입지 선정 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -118,6 +128,22 @@ class OptimizeRequest(BaseModel):
     population: int = Field(60, ge=12, le=160)
     generations: int = Field(60, ge=1, le=150)
     area_id: str = Field('dongjak', min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')
+    travel_mode: Literal['distance', 'time'] = 'distance'
+    threshold_min: float = Field(10, ge=1, le=60)
+    condition: Literal['normal', 'heat', 'ice'] = 'normal'
+    mobility: Literal['standard', 'slow', 'wheelchair'] = 'standard'
+    heat_speed_factor: float = Field(.8, gt=0, le=1)
+    ice_speed_factor: float = Field(1, gt=0, le=1)
+    slow_speed_factor: float = Field(.6, gt=0, le=1)
+    wheelchair_speed_mps: float = Field(.85, gt=0, le=2)
+    wheelchair_max_slope_deg: float | None = Field(None, gt=0, lt=90)
+    ice_restriction: Literal['none', 'steep', 'north_facing_steep'] = 'north_facing_steep'
+    ice_slope_threshold_deg: float = Field(10, ge=0, lt=90)
+    ice_north_halfwidth_deg: float = Field(45, ge=0, le=180)
+    ice_missing_aspect_policy: Literal['retain', 'exclude'] = 'retain'
+    max_abs_grade: float | None = Field(None, gt=0)
+    transit_mode: Literal['rail', 'combined'] = 'rail'
+    transit_walk_min: float = Field(5, ge=1, le=30)
 
 
 class AreaLoadRequest(BaseModel):
@@ -179,11 +205,12 @@ def national_preview():
 def health():
     return {
         "status": "ok" if _engine is not None and _ai is not None else "initializing",
-        "version": "3.0.0",
+        "version": "3.1.0",
         "uptime_seconds": round(time.time() - _started_at, 1),
         "app_id": "climategis-studio",
         "photo_feature": False,
         "external_ai_key_required": False,
+        "features": ['directed_slope_time', 'climate_scenarios', 'bus_shelter_layers', 'weight_sensitivity'],
         "engine_error": _startup_error,
     }
 
@@ -219,11 +246,38 @@ def bootstrap(area_id: str = 'dongjak'):
 def optimize_cached(serialized: str) -> dict:
     request = json.loads(serialized)
     try:
-        _, ai = areas().engines(request.get('area_id'))
+        gis, ai = areas().engines(request.get('area_id'))
     except (KeyError, FileNotFoundError) as exc:
         raise ValueError('지역 없음') from exc
-    result = ai.optimize(request)
+    legacy = (request.get('travel_mode', 'distance') == 'distance'
+              and request.get('condition', 'normal') == 'normal'
+              and request.get('mobility', 'standard') == 'standard'
+              and request.get('transit_mode', 'rail') == 'rail')
+    result = ai.optimize(request) if legacy else planning().optimize(gis, ai, request)
     return clean_json(result)
+
+
+@app.get('/api/support/{area_id}')
+def support_layers(area_id: str):
+    try:
+        gis, _ = areas().engines(area_id)
+        return clean_json(planning().support(gis, area_id))
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, '지역 없음') from exc
+
+
+@app.post('/api/planning/compare')
+def compare_planning(request: OptimizeRequest):
+    try:
+        gis, ai = areas().engines(request.area_id)
+        return clean_json(planning().compare(gis, ai, request.model_dump()))
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.exception('Planning comparison failed')
+        raise HTTPException(500, '조건 비교 중 오류가 발생했습니다.') from exc
 
 
 @app.get('/api/regions/search')
@@ -332,7 +386,10 @@ def export_geojson(request: OptimizeRequest):
         "selection_conditions": request.model_dump(),
         "method": result.get("method"),
         "summary": result.get("summary"),
-        "sources": areas().engines(request.area_id)[0].bootstrap().get("sources", []),
+        "sources": result.get('sources', areas().engines(request.area_id)[0].bootstrap().get("sources", [])),
+        "coverage_metrics": result.get('coverage_metrics'),
+        "assumptions": result.get('assumptions', []),
+        "data_quality": result.get('data_quality', {}),
     }
     return JSONResponse(
         clean_json(fc),

@@ -12,6 +12,9 @@
 !area_service.py
 !region_search.py
 !gis_layers.py
+!climate_accessibility.py
+!urban_support_data.py
+!planning_service.py
 !data/
 !data/**
 !static/

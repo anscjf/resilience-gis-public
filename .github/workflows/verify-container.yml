@@ -87,6 +87,27 @@ jobs:
                             'sample_coverage_pct': coverage.get('sample_coverage_pct')}))
           PY
 
+      - name: Verify added time, climate and official-support functions
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          base = 'http://127.0.0.1:17860'
+          with urllib.request.urlopen(base + '/api/support/dongjak', timeout=60) as response:
+              support = json.load(response)
+          assert support['availability']['bus_stops']['count'] == 749
+          assert support['availability']['heat_shelters']['count'] == 177
+          payload = dict(area_id='dongjak', hub_count=3, travel_mode='time', threshold_min=10,
+                         transit_mode='combined', ice_restriction='north_facing_steep')
+          request = urllib.request.Request(base + '/api/planning/compare',
+              data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+          with urllib.request.urlopen(request, timeout=300) as response:
+              result = json.load(response)
+          assert [r['covered_sample_points'] for r in result['scenario_comparison']] == [10, 9, 8]
+          assert [r['changed_hubs'] for r in result['sensitivity']] == [0, 0, 1, 1, 0]
+          print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
+          PY
+
       - name: Verify saved areas under free-instance memory limit
         run: |
           python3 - <<'PY'
