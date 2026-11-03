@@ -1,0 +1,126 @@
+name: Verify GIS container
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: verify-gis-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  container-smoke-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Build Linux container
+        run: docker build --pull --tag resilience-gis:ci .
+
+      - name: Start loopback-only test container
+        run: >-
+          docker run --detach --name resilience-gis-ci
+          --publish 127.0.0.1:17860:7860
+          --memory=512m --memory-swap=512m --cpus=0.1
+          --env PORT=7860
+          resilience-gis:ci
+
+      - name: Verify engine readiness
+        run: |
+          python3 - <<'PY'
+          import json
+          import time
+          import urllib.request
+
+          url = 'http://127.0.0.1:17860/api/health'
+          deadline = time.monotonic() + 300
+          while time.monotonic() < deadline:
+              try:
+                  with urllib.request.urlopen(url, timeout=5) as response:
+                      body = json.load(response)
+                  if (body.get('status') == 'ok'
+                          and body.get('app_id') == 'climategis-studio'
+                          and body.get('engine_error') is None):
+                      print('GIS engines ready')
+                      break
+              except Exception:
+                  pass
+              time.sleep(2)
+          else:
+              raise SystemExit('GIS engines did not become ready within 300 seconds')
+          PY
+
+      - name: Verify unprivileged runtime and one-hub analysis
+        run: |
+          docker exec resilience-gis-ci python -c 'import os; assert os.geteuid() == 1000'
+          python3 - <<'PY'
+          import json
+          import math
+          import urllib.request
+
+          payload = {'area_id': 'dongjak', 'hub_count': 1,
+                     'radius_m': 500, 'algorithm': 'exact'}
+          request = urllib.request.Request(
+              'http://127.0.0.1:17860/api/optimize',
+              data=json.dumps(payload).encode('utf-8'),
+              headers={'Content-Type': 'application/json'})
+          with urllib.request.urlopen(request, timeout=180) as response:
+              result = json.load(response)
+          selected = result.get('selected_ids', [])
+          coverage = result.get('coverage_metrics', {})
+          assert len(selected) == 1, 'Expected one selected investigation point'
+          assert len(result.get('selected', [])) == 1
+          assert math.isfinite(result['objective_score'])
+          assert result.get('validation', {}).get('verified') is True
+          assert coverage.get('total_sample_points', 0) > 0
+          assert 0 <= coverage['covered_sample_points'] <= coverage['total_sample_points']
+          print(json.dumps({'selected_ids': selected,
+                            'objective_score': result['objective_score'],
+                            'sample_coverage_pct': coverage.get('sample_coverage_pct')}))
+          PY
+
+      - name: Verify saved areas under free-instance memory limit
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          base = 'http://127.0.0.1:17860'
+          for area_id in ['area_766294b41fbc', 'area_4c43b50925db', 'dongjak']:
+              with urllib.request.urlopen(base + '/api/areas/' + area_id, timeout=180) as response:
+                  bundle = json.load(response)
+              assert isinstance(bundle, dict) and bundle, area_id
+              request = urllib.request.Request(
+                  base + '/api/optimize',
+                  data=json.dumps({'area_id': area_id, 'hub_count': 2,
+                                   'radius_m': 500, 'algorithm': 'exact'}).encode(),
+                  headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=180) as response:
+                  result = json.load(response)
+              assert len(result['selected_ids']) == 2, area_id
+              assert result['validation']['verified'], area_id
+              print(json.dumps({'area_id': area_id, 'selected_ids': result['selected_ids'],
+                                'score': result['objective_score']}))
+          PY
+          docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
+          test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker logs resilience-gis-ci || true
+
+      - name: Stop test container
+        if: always()
+        run: |
+          if docker container inspect resilience-gis-ci >/dev/null 2>&1; then
+            docker stop --time 10 resilience-gis-ci
+            docker rm resilience-gis-ci
+          fi

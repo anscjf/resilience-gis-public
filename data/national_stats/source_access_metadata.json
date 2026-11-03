@@ -1,0 +1,36 @@
+{
+  "checked_on": "2026-11-03",
+  "runtime_policy": "확보된 공식 관측 캐시만 읽기. 다른 지역 통계 대입이나 누락값 0.5 대체를 하지 않음.",
+  "kosis": {
+    "access_used": "연결된 KOSIS MCP의 공식 getMeta 및 statistics_data 조회",
+    "packaged_cache": "kosis_county_2025.json",
+    "reference_year": "2025",
+    "population_metadata_codes_requested": 279,
+    "population_regions_observed": 266,
+    "population_age_observations": 2394,
+    "population_age_bands": ["계", "65-69", "70-74", "75-79", "80-84", "85-89", "90-94", "95-99", "100+"],
+    "disability_source_regions_observed_including_totals": 266,
+    "disability_regions_joined_to_population": 248,
+    "join_rule": "시군구만 대상으로 광역명 및 공백 제거 지역명이 정확히 일치하는 경우. 서로 다른 원천 지역코드를 보존하고 임의 코드 변환 금지.",
+    "overlap_warning": "시 전체와 그 소속 일반구가 함께 포함됨. 2개 출장소는 원천의 인구 0 관측이며 비율은 정의하지 않음. 지역 레코드를 단순 합산하지 않음.",
+    "deployment_limitation": "MCP 서비스의 인증정보는 로컬 앱에 자동 전달되지 않음. 앱에서 최신 연도를 실시간 조회한다고 표시하지 않음."
+  },
+  "sgis": {
+    "official_documentation": "https://sgis.mods.go.kr/developer/html/openApi/api/data.html",
+    "authentication_endpoint": "https://sgisapi.kostat.go.kr/OpenAPI3/auth/authentication.json",
+    "population_endpoint": "https://sgisapi.kostat.go.kr/OpenAPI3/stats/searchpopulation.json",
+    "required_credentials": ["consumer_key", "consumer_secret", "accessToken"],
+    "observed_documentation": "준비하기에서 인증키 발급 필요를 명시. 인증 API consumer_key·consumer_secret 필수, 인구통계 accessToken 필수.",
+    "meaning": "SGIS 인구주택총조사 자료를 주민등록인구로 바꾸어 부르거나 양 통계의 분모를 혼용하지 않음.",
+    "runtime_status": "미연결; 인증키가 있다고 가정하지 않음"
+  },
+  "molit_apartment_trade": {
+    "official_catalog": "https://www.data.go.kr/data/15126468/openapi.do",
+    "official_general_catalog": "https://www.data.go.kr/data/15126469/openapi.do",
+    "service_endpoint": "https://apis.data.go.kr/1613000/RTMSDataSvcAptTradeDev/getRTMSDataSvcAptTradeDev",
+    "credential": "공공데이터포털 API 인증키",
+    "observed_official_response": "인증 없이 공식 포털 페이지 조회시 API 인증키를 요청 파라미터에 포함하라는 안내를 확인함.",
+    "runtime_status": "전국 가격 미수집; null 및 제외 기준으로 반환",
+    "local_data_warning": "기존 동작구 2025 법정동 실거래 가격을 다른 시군구·동·개별 부지 가격으로 대입하지 않음."
+  }
+}

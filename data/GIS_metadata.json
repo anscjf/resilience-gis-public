@@ -1,0 +1,109 @@
+{
+  "network_source": "OSM official Map API",
+  "osm_raw_files": [
+    "osm_map_0.osm",
+    "osm_map_1.osm",
+    "osm_map_2.osm"
+  ],
+  "download_boxes": [
+    [
+      126.936,
+      37.494,
+      126.9555,
+      37.511
+    ],
+    [
+      126.9555,
+      37.494,
+      126.975,
+      37.511
+    ],
+    [
+      126.922,
+      37.489,
+      126.936,
+      37.511
+    ]
+  ],
+  "processing": {
+    "analysis_crs": "EPSG:5186",
+    "display_crs": "EPSG:4326",
+    "walk": "largest connected public walking network; stairs removed for wheelchair",
+    "drive": "largest strongly connected vehicle road subnetwork, OSM one-way tags applied",
+    "grade": "atan(abs(30mDEM node elevation difference)/edge horizontal length), contextual estimate",
+    "demand": "24 spatially spread residential-road node scenario samples; no resident population allocated",
+    "candidates": "28 public driving-road nodes overlapping walking network and 15-dong/9-legal-dong layers. All sites public-space/property vacancy unverified."
+  },
+  "sources": [
+    {
+      "name": "실제 도로·보행로",
+      "publisher": "OpenStreetMap contributors",
+      "url": "https://www.openstreetmap.org/copyright",
+      "method": "OSM 공식 Map API 3영역 XML",
+      "retrieved": "2026-11-03",
+      "license": "ODbL"
+    },
+    {
+      "name": "고령·등록장애·수급자",
+      "publisher": "KOSIS 및 서울 데이터 허브",
+      "year": 2024,
+      "url": "https://kosis.kr/",
+      "detail": "15행정동 집계; 개별 가구 위치와 인원 교집합 미확인"
+    },
+    {
+      "name": "아파트 실거래 단위가격",
+      "publisher": "서울 열린데이터광장 OA-21275",
+      "year": 2025,
+      "url": "https://data.seoul.go.kr/dataList/OA-21275/S/1/datasetView.do",
+      "detail": "법정동 중위값 만원/㎡; Hub 임대료·주민소득 아님"
+    },
+    {
+      "name": "표고·지형 경사",
+      "publisher": "Mapzen Terrain Tiles / USGS",
+      "url": "https://registry.opendata.aws/terrain-tiles/",
+      "detail": "약30m DEM; 보행로 실제 경사·결빙 관측 아님"
+    },
+    {
+      "name": "행정동 경계",
+      "publisher": "SGIS 기반 vuski/admdongkor 재가공",
+      "year": "2026-10-01",
+      "url": "https://github.com/vuski/admdongkor/tree/master/ver20261001",
+      "detail": "표시용 경계8m 단순화; 후보 사회지표 할당은 원본 경계 포함관계"
+    },
+    {
+      "name": "법정동 경계",
+      "publisher": "V-World 기반 KnellBalm/kr-admin-geojson 재가공",
+      "year": "2023-07-29",
+      "url": "https://github.com/KnellBalm/kr-admin-geojson",
+      "detail": "표현용 단순화 경계; 행정동과 별도"
+    },
+    {
+      "name": "철도역 대표좌표",
+      "publisher": "서울 T Data 교통정책지원시스템",
+      "url": "https://t-data.seoul.go.kr/dataprovide/trafficdataviewfile.do?data_id=36",
+      "retrieved": "2026-11-03",
+      "detail": "역 대표좌표 인근 실제 보행노드 접근거리; 출입구·승강기 접근 경로 검증 아님"
+    },
+    {
+      "name": "등록장애인 동별 현황",
+      "publisher": "서울 데이터 허브",
+      "year": 2024,
+      "url": "https://data.seoul.go.kr/bsp/wgs/dataView/data300View/87.do",
+      "detail": "성별계의9연령구간합산, 2024한국인주민등록인구 분모"
+    },
+    {
+      "name": "국민기초생활보장 수급자",
+      "publisher": "KOSIS 서울특별시",
+      "year": 2024,
+      "url": "https://kosis.kr/statHtml/statHtml.do?orgId=201&tblId=DT_201004_O110034_2020",
+      "detail": "동별 수급자 비율은 경제적 지원 대상 분포이며 소득 실측값 아님"
+    },
+    {
+      "name": "등록인구·65세이상고령자",
+      "publisher": "KOSIS 서울특별시",
+      "year": 2024,
+      "url": "https://kosis.kr/statHtml/statHtml.do?orgId=201&tblId=DT_201004_O020003",
+      "detail": "동별 한국인 주민등록인구·65세이상 고령자"
+    }
+  ]
+}

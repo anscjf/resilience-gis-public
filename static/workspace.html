@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="theme-color" content="#172b3b"><title>동작구 기후적응 거점 · 입지 분석</title>
+  <link rel="stylesheet" href="/static/vendor/leaflet.css"><link rel="stylesheet" href="/static/workspace.css?v=2">
+  <script defer src="/static/vendor/leaflet.js"></script><script defer src="/static/workspace.js?v=2"></script>
+</head>
+<body>
+<header class="project-bar">
+  <div class="project-identity"><svg class="project-symbol" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 4h7v7H3zM14 4h7v7h-7zM3 15h7v6H3zM14 15h7v6h-7z"/></svg><strong>동작구</strong><span class="project-separator"></span><h1>기후적응 거점 입지 분석</h1><span class="project-scope">상도·흑석 생활권</span></div>
+  <div class="project-actions"><button id="sources-button" class="tool-button">자료·산정 기준</button><div class="export-wrap"><button id="export-button" class="tool-button" aria-expanded="false">내보내기 <span aria-hidden="true">⌄</span></button><div id="export-menu" class="export-menu" hidden><button data-export="svg">현재 지도 SVG</button><button data-export="geojson">후보 좌표 GeoJSON</button><button data-export="json">분석 결과 JSON</button></div></div><span class="project-version">연구용</span></div>
+</header>
+<main class="analysis-workspace">
+  <aside class="control-rail" aria-label="지도 구성과 분석 조건">
+    <div class="study-caption"><span class="overline">분석 범위</span><h2>상도·흑석</h2><p id="study-summary">공간자료 연결 중</p></div>
+    <nav class="panel-tabs" aria-label="분석 설정"><button data-pane="layers" class="active" aria-selected="true">지도 구성</button><button data-pane="criteria" aria-selected="false">선정 조건</button></nav>
+    <div class="rail-scroll">
+      <section id="layers-pane">
+        <div class="rail-section"><label class="section-label" for="theme-select">주제도</label><select id="theme-select"><option value="terrain">지형·경사</option><option value="social">고령·장애·수급 분포</option><option value="price">지역 주택가격</option></select><div id="theme-description" class="small-caption">지형 위에서 보행망과 후보 위치를 비교합니다.</div></div>
+        <div class="rail-section"><h3 class="section-label">공간 레이어</h3><div class="layer-tree">
+          <label><input id="layer-candidates" type="checkbox" checked><i class="layer-symbol symbol-candidate"></i><span>조사 후보지</span><small id="candidate-layer-count">28</small></label>
+          <label><input id="layer-origins" type="checkbox" checked><i class="layer-symbol symbol-origin"></i><span>주거도로 표본점</span><small>24</small></label>
+          <label><input id="layer-stations" type="checkbox" checked><i class="layer-symbol symbol-station"></i><span>도시철도역</span></label>
+          <label><input id="layer-roads" type="checkbox" checked><i class="layer-symbol symbol-road"></i><span>도로·보행망</span></label>
+          <label><input id="layer-buildings" type="checkbox" checked><i class="layer-symbol symbol-building"></i><span>건축물</span></label>
+          <label><input id="layer-terrain" type="checkbox" checked><i class="layer-symbol symbol-terrain"></i><span>지형 음영</span></label>
+          <label><input id="layer-labels" type="checkbox" checked><i class="layer-symbol symbol-label">가</i><span>도로·주요 시설명</span></label>
+          <label><input id="layer-boundaries" type="checkbox"><i class="layer-symbol symbol-boundary"></i><span>행정동 경계</span></label>
+        </div></div>
+        <div class="rail-section"><h3 class="section-label">자료 기준</h3><dl class="source-dates"><div><dt>인구·사회지표</dt><dd>2024</dd></div><div><dt>주택 실거래</dt><dd>2025</dd></div><div><dt>공간 분석 단위</dt><dd>도로망·행정동</dd></div></dl><button id="sources-link" class="inline-link">출처 및 분석 가정 보기 ↗</button></div>
+        <div class="rail-section rail-note"><span class="section-label">후보의 의미</span><p>유휴공간을 조사할 우선 위치입니다. 건물의 공실·용도·사용권은 별도 확인 대상입니다.</p></div>
+      </section>
+      <section id="criteria-pane" hidden>
+        <div class="rail-section"><h3 class="section-label">배치 조건</h3><div class="form-row"><label for="hub-count">거점 수</label><select id="hub-count"><option value="1">1개</option><option value="2">2개</option><option value="3">3개</option></select></div><div class="form-row"><label for="radius-range">보행망 도달거리</label><output id="radius-value">500 m</output></div><input id="radius-range" type="range" min="300" max="1000" step="50" value="500"><div class="range-ends"><span>300 m</span><span>1,000 m</span></div></div>
+        <div class="rail-section"><label class="section-label" for="preset-select">평가 비중</label><select id="preset-select"><option value="balanced">균형 설정</option><option value="demand">주민 수요 우선</option><option value="gap">역 접근공백 우선</option><option value="slope">완만한 거점 우선</option><option value="custom">직접 설정</option></select><div class="weights">
+          <div class="weight-control"><div><label for="weight-demand">주민 수요</label><output id="weight-output-demand">40%</output></div><input id="weight-demand" type="range" min="0" max="100" value="40"><p>고령·등록장애·수급률 가중 연결률</p></div>
+          <div class="weight-control"><div><label for="weight-access_gap">기존 접근공백</label><output id="weight-output-access_gap">30%</output></div><input id="weight-access_gap" type="range" min="0" max="100" value="30"><p>역 접근이 부족한 지역의 연결</p></div>
+          <div class="weight-control"><div><label for="weight-slope">거점의 지형</label><output id="weight-output-slope">20%</output></div><input id="weight-slope" type="range" min="0" max="100" value="20"><p>후보 지점의 상대적 저경사</p></div>
+          <div class="weight-control"><div><label for="weight-price">지역 주택가격</label><output id="weight-output-price">10%</output></div><input id="weight-price" type="range" min="0" max="100" value="10"><p>법정동 아파트 단위가격 참고</p></div>
+        </div><div class="constraint-row"><span>차량도로 연결</span><b>필수 조건</b></div><p class="small-caption">현재 후보는 모두 차량망에 연결됩니다.</p></div>
+        <div class="rail-section"><h3 class="section-label">탐색 방법</h3><select id="algorithm-select"><option value="genetic">유전알고리즘 + 전수 검증</option><option value="exact">전체 조합 직접 비교</option></select><details class="model-options"><summary>계산 설정</summary><div class="form-row"><label for="generations-select">세대 수</label><select id="generations-select"><option>30</option><option selected>60</option><option>100</option></select></div><div class="form-row"><label for="population-select">집단 크기</label><select id="population-select"><option>30</option><option selected>60</option><option>100</option></select></div><div class="form-row"><label for="seed-input">난수 시드</label><input id="seed-input" type="number" value="42" min="0" max="999999"></div></details></div>
+      </section>
+    </div>
+    <div class="run-area"><div class="run-state" id="analysis-state">자료를 준비하고 있습니다.</div><button id="run-button" class="run-button" disabled><span id="run-text">후보지 비교</span><span aria-hidden="true">→</span></button></div>
+  </aside>
+
+  <section class="map-stage" aria-label="입지 분석 지도">
+    <div id="map" aria-label="실제 건물과 도로를 바탕으로 한 후보지 지도"></div>
+    <div class="map-toolbar"><div class="map-toolbar-group"><button id="fit-study">생활권 전체</button><button id="focus-selected" class="active">선정 위치</button></div><span id="map-condition" class="map-condition">보행망 500m · 1개 거점</span></div>
+    <div id="map-loading" class="map-loading">공간자료를 불러오는 중입니다.</div>
+    <div id="map-legend" class="map-legend"></div>
+    <div class="map-zoom"><button id="zoom-in" aria-label="지도 확대">+</button><button id="zoom-out" aria-label="지도 축소">−</button></div>
+    <div class="map-scale"><span id="scale-line"></span><span id="scale-label">100 m</span></div>
+  </section>
+
+  <aside class="detail-panel" aria-label="선정 위치와 근거">
+    <div class="detail-heading"><span class="overline" id="result-mode-label">후보 입지</span><div><h2 id="result-title">우선 조사 위치</h2><select id="selected-site-select" aria-label="선정 거점" hidden></select></div></div>
+    <nav class="detail-tabs"><button data-detail="site" class="active" aria-selected="true">대상지</button><button data-detail="method" aria-selected="false">산정 근거</button></nav>
+    <div class="detail-scroll"><div id="site-dossier"><p class="loading-copy">도로망과 지역 지표를 연결하고 있습니다.</p></div><div id="method-dossier" hidden></div></div>
+  </aside>
+
+  <section class="comparison-panel" aria-label="전체 조사 후보 비교">
+    <div class="comparison-toolbar"><h2>조사 후보 비교 <span id="table-count">28</span></h2><div><label class="selection-filter"><input type="checkbox" id="selected-only">선정 후보만</label><input id="table-search" class="table-search" type="search" placeholder="동·도로명 검색" aria-label="후보 검색"><button id="table-fit" class="inline-link">전체 위치 ↗</button></div></div>
+    <div class="table-scroll"><table class="candidate-table"><thead><tr><th><button class="sort-button" data-sort="rank">순위</button></th><th class="location-col"><button class="sort-button" data-sort="name">후보 위치</button></th><th><button class="sort-button" data-sort="slope">경사 °</button></th><th><button class="sort-button" data-sort="station">역 거리 m</button></th><th><button class="sort-button" data-sort="older">고령 %</button></th><th><button class="sort-button" data-sort="disabled">등록장애 %</button></th><th><button class="sort-button" data-sort="price">가격 만원/㎡</button></th><th><button class="sort-button" data-sort="covered">연결 표본</button></th><th><button class="sort-button" data-sort="score">단독 평가</button></th></tr></thead><tbody id="candidate-table-body"></tbody></table></div>
+  </section>
+</main>
+<footer class="status-bar"><span><i id="connection-indicator"></i><span id="network-state">공간 엔진 연결 중</span></span><span id="map-coordinates">동작구 · 상도–흑석</span><span>WGS 84 <b>EPSG:4326</b></span></footer>
+<div id="toast" class="toast" role="status" hidden></div>
+<dialog id="sources-dialog" class="sources-dialog"><div class="dialog-heading"><div><span class="overline">자료와 방법</span><h2>자료·산정 기준</h2></div><button class="close-dialog" aria-label="닫기">×</button></div><div class="dialog-body"><h3>사용 자료</h3><div id="source-list"></div><h3>분석 범위와 가정</h3><div id="assumption-list"></div></div><div class="dialog-footer"><button class="close-dialog tool-button">닫기</button></div></dialog>
+</body></html>
