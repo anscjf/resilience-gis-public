@@ -8,7 +8,7 @@
 - `data/`에 기본 `bootstrap.json`, `candidate_context.json`, `graphs.pkl` 등이 포함되어야 합니다. 비어 있는 볼륨으로 이 폴더를 가리면 기본 엔진이 시작되지 않습니다.
 - 프로세스는 UID/GID 1000으로 실행하며 `data/`에 쓸 수 있어야 합니다. 새 GIS·검색 캐시는 이 폴더 아래에 저장합니다.
 - 작업 상태와 영역 엔진이 프로세스 메모리에 있으므로 기본 구성은 단일 replica·Uvicorn worker 1개입니다.
-- 메모리는 1GiB 이상을 출발점으로 검토합니다. 지역을 추가로 불러오면 메모리와 디스크 사용량이 증가합니다.
+- Linux CI에서 메모리 512MiB·추가 swap 없음·0.1CPU 제한으로 초기화와 저장된 동작구·춘천·부산 지역의 최적화가 통과했습니다. 신규 지역 수집·동시 요청·장시간 실행까지 같은 한도에서 검증한 것은 아니며, 지역을 추가로 불러오면 메모리와 디스크 사용량이 증가합니다.
 
 `PORT` 환경변수의 기본값은 `7860`이며 서버는 `0.0.0.0`에 바인딩합니다. `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`는 이미지에서 각각 `1`로 설정합니다. 실행기에는 외부 AI 키가 필요하지 않습니다.
 
@@ -33,14 +33,17 @@ docker run --rm resilience-gis:local --preflight-only
 
 ## CI 검증
 
-`.github/workflows/verify-container.yml`은 Ubuntu에서 Docker 이미지를 빌드한 뒤 다음 항목을 검사합니다.
+`.github/workflows/verify-container.yml`은 Ubuntu 24.04에서 Docker 이미지를 빌드한 뒤 메모리 512MiB·추가 swap 없음·0.1CPU 제한으로 다음 항목을 검사합니다.
 
 1. 루프백에만 노출한 시험 컨테이너의 JSON 준비 상태
 2. UID 1000 실행 여부
 3. 동작구·거점 1개·보행 반경 500m의 실제 `/api/optimize` 응답
-4. 성공·실패 모두 시험 컨테이너 종료
+4. 저장된 춘천·부산·동작구 자료 로딩과 거점 2개·보행 반경 500m의 최적화 응답, OOM 종료 여부
+5. 성공·실패 모두 시험 컨테이너 종료
 
-CI는 공개 서버를 제공하거나 터널을 열지 않습니다. 이 환경에는 Docker가 설치되어 있지 않아 작성 시점의 Docker 빌드·컨테이너 실행·GitHub Actions 통과는 아직 검증되지 않았습니다. 실제 CI 결과를 확인한 뒤 배포 상태를 판단해야 합니다.
+위 검사는 [GitHub Actions 실행 41682231260](https://github.com/anscjf/resilience-gis-public/actions/runs/41682231260), 커밋 [`a1f98d5fd8f9d193e0e402e07ed096c30d19742a`](https://github.com/anscjf/resilience-gis-public/commit/a1f98d5fd8f9d193e0e402e07ed096c30d19742a)에서 모두 통과했습니다. 종료 직전 `docker stats`의 메모리 사용량은 308.3MiB였으며, 이는 해당 시점의 값으로 최대 사용량(peak)을 측정한 결과가 아닙니다.
+
+CI는 공개 서버를 제공하거나 터널을 열지 않습니다. Render의 공개 서비스 생성·실제 서비스 URL·외부 접속은 아직 검증하지 않았습니다.
 
 ## 자료 저장과 외부 연결
 
