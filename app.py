@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.3.0",
+    version="3.4.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -317,6 +317,14 @@ def area_job(job_id: str):
         return clean_json(areas().job(job_id))
     except KeyError as exc:
         raise HTTPException(404, '작업 없음') from exc
+
+
+@app.get('/api/areas/{area_id}/overview')
+def area_overview(area_id: str):
+    try:
+        return JSONResponse(areas().manager().district_overview(area_id))
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, '지역 없음') from exc
 
 
 @app.get('/api/areas/{area_id}')

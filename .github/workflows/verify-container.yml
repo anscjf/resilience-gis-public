@@ -183,6 +183,25 @@ jobs:
           docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
           test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false
 
+      - name: Verify Seocho district map and separate analysis extent
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          area_url = 'http://127.0.0.1:17860/api/areas/area_01df0be2f4a3'
+          with urllib.request.urlopen(area_url, timeout=90) as response:
+              local = json.load(response)['bootstrap']
+          with urllib.request.urlopen(area_url + '/overview', timeout=90) as response:
+              district = json.load(response)
+          assert district['scope'] == 'district'
+          assert len(district['layers']['dongs']['features']) == 18
+          assert district['terrain_grid_m'] == 100
+          assert district['terrain_coverage']['observed_grid_cells'] == 4987
+          assert local['terrain_coverage']['observed_grid_cells'] == 625
+          assert district['bounds'] != local['collection_bounds']
+          PY
+
       - name: Show container logs on failure
         if: failure()
         run: docker logs resilience-gis-ci || true

@@ -23,7 +23,26 @@ class NationalAPIContractTests(unittest.TestCase):
 
     def test_unknown_area_does_not_fall_back_to_dongjak(self):
         self.assertEqual(self.client.get('/api/areas/unknown_area').status_code,404)
+        self.assertEqual(self.client.get('/api/areas/unknown_area/overview').status_code,404)
         self.assertEqual(self.client.post('/api/optimize',json={'area_id':'unknown_area'}).status_code,422)
+
+    def test_offline_district_overview_preserves_local_analysis_extent(self):
+        area_id = 'area_9c21b603a533'
+        with patch('national_gis._download', side_effect=AssertionError('offline county required network')):
+            before = self.client.get(f'/api/areas/{area_id}').json()['bootstrap']
+            response = self.client.get(f'/api/areas/{area_id}/overview')
+            self.assertEqual(response.status_code, 200, response.text[:300])
+            after = self.client.get(f'/api/areas/{area_id}').json()['bootstrap']
+        display = response.json()
+        self.assertEqual(display['scope'], 'district')
+        self.assertEqual(display['terrain_grid_m'], 200)
+        self.assertEqual(display['terrain_coverage']['coverage_pct'], 100)
+        self.assertEqual(len(display['layers']['dongs']['features']), 16)
+        self.assertGreater(len(display['layers']['terrain']['features']), 3_000)
+        self.assertLess(display['bounds'][0][0], before['collection_bounds'][0][0])
+        self.assertEqual(after['collection_bounds'], before['collection_bounds'])
+        self.assertEqual(after['terrain_coverage'], before['terrain_coverage'])
+        self.assertEqual(after['candidates'], before['candidates'])
 
     def test_region_coordinates_are_validated(self):
         for payload in [{'lat':50,'lon':129},{'lat':35,'lon':140},{'lat':35,'lon':129,'radius_m':10000}]:

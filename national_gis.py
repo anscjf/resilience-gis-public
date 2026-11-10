@@ -23,8 +23,9 @@ import requests
 from PIL import Image
 from pyproj import Transformer
 from scipy.spatial import cKDTree
+from shapely import area as geometry_area, box as geometry_box, intersection as geometry_intersection
 from shapely.geometry import Point, Polygon, LineString, box, mapping, shape
-from shapely.ops import transform as geometry_transform
+from shapely.ops import transform as geometry_transform, unary_union
 
 from gis_engine import GISEngine
 from gis_layers import enrich_analysis_layers
@@ -34,6 +35,9 @@ from urban_support_data import dem_gradients, sample_terrain_aspect
 VERSION = "national-actual-osm-v2"
 ADMIN_VERSION = "exact-admin-join-v4"
 ADMIN_FILENAME = "HangJeongDong_ver20261001.geojson"
+OVERVIEW_VERSION = "district-terrain-v1"
+OVERVIEW_MAX_CELLS = 12_000
+OVERVIEW_MAX_TILES = 16
 CRS = 5179
 TO_XY = Transformer.from_crs(4326, CRS, always_xy=True)
 TO_LL = Transformer.from_crs(CRS, 4326, always_xy=True)
@@ -60,7 +64,18 @@ def write_json(path, obj):
                                     separators=(",", ":")), encoding="utf8")
 
 
-def terrain_cells(extent, slope=None, transform=None):
+def clip_overview_features(features, mask):
+    clipped = []
+    for item in features:
+        geometry = shape(item["geometry"]).intersection(mask)
+        if geometry.geom_type == "GeometryCollection":
+            geometry = unary_union([part for part in geometry.geoms if part.area])
+        if not geometry.is_empty and geometry.area:
+            clipped.append(feat(mapping(geometry), item["properties"].copy()))
+    return clipped
+
+
+def terrain_cells(extent, slope=None, transform=None, *, grid_size_m=100):
     """Partition the whole extent, accounting separately for unobserved cells."""
     minx, miny, maxx, maxy = extent.bounds
     if transform and (transform.b or transform.d or transform.a <= 0 or transform.e >= 0):
@@ -68,15 +83,16 @@ def terrain_cells(extent, slope=None, transform=None):
     observed, missing = [], []
     weighted_area = 0.
     total_cells = 0
-    for x in range(math.floor(minx / 100) * 100, math.ceil(maxx / 100) * 100, 100):
-        for y in range(math.floor(miny / 100) * 100, math.ceil(maxy / 100) * 100, 100):
-            cell = box(x, y, x+100, y+100).intersection(extent)
+    for x in range(math.floor(minx / grid_size_m) * grid_size_m, math.ceil(maxx / grid_size_m) * grid_size_m, grid_size_m):
+        for y in range(math.floor(miny / grid_size_m) * grid_size_m, math.ceil(maxy / grid_size_m) * grid_size_m, grid_size_m):
+            cell = box(x, y, x+grid_size_m, y+grid_size_m).intersection(extent)
             if cell.is_empty or cell.area == 0:
                 continue
             total_cells += 1
             value, fraction, count = None, 0., 0
             if slope is not None:
                 left, bottom, right, top = cell.bounds
+                pixel_area = abs(transform.a*transform.e)
                 left_col, right_col = (left-transform.c)/transform.a, (right-transform.c)/transform.a
                 top_row, bottom_row = (top-transform.f)/transform.e, (bottom-transform.f)/transform.e
                 col0, row0 = math.floor(left_col), math.floor(top_row)
@@ -88,17 +104,21 @@ def terrain_cells(extent, slope=None, transform=None):
                     widths = np.minimum(cols+1, right_col) - np.maximum(cols, left_col)
                     heights = np.minimum(rows+1, bottom_row) - np.maximum(rows, top_row)
                     weights = np.outer(heights, widths)
+                    if not math.isclose(cell.area, (right-left)*(top-bottom), abs_tol=1e-6):
+                        px, py = np.meshgrid(transform.c + cols*transform.a, transform.f + rows*transform.e)
+                        pixels = geometry_box(px, py+transform.e, px+transform.a, py)
+                        weights = geometry_area(geometry_intersection(pixels, cell))/pixel_area
                     samples = slope[r0:r1, c0:c1]
                     valid = (weights > 0) & np.isfinite(samples)
                     count = int(valid.sum())
                     if count:
                         value = round(float(np.average(samples[valid], weights=weights[valid])), 2)
-                        fraction = float(weights[valid].sum()) / ((right_col-left_col)*(bottom_row-top_row))
+                        fraction = min(1., float(weights[valid].sum())*pixel_area/cell.area)
                         if math.isclose(fraction, 1., abs_tol=1e-10):
                             fraction = 1.
             weighted_area += fraction * cell.area
             properties = {
-                "slope_deg": value, "cell_m": 100, "source": "Terrain Tiles DEM",
+                "slope_deg": value, "cell_m": grid_size_m, "source": "Terrain Tiles DEM",
                 "valid_samples": count, "sample_coverage_pct": round(100*fraction, 2),
                 "terrain_status": "observed" if fraction == 1 else "partial" if count else "missing",
             }
@@ -114,19 +134,21 @@ def terrain_cells(extent, slope=None, transform=None):
         "partial_grid_cells": len(missing)-missing_count, "missing_grid_cells": missing_count,
         "coverage_pct": round(100*weighted_area/extent.area, 2),
         "raster_resolution_m": [abs(transform.a), abs(transform.e)] if transform else None,
-        "grid_size_m": 100, "distance_crs": "EPSG:5179",
+        "grid_size_m": grid_size_m, "distance_crs": "EPSG:5179",
         "method": "수집경계 안에서 유효 원자료 셀과 겹치는 면적을 집계한 자료 수집률",
     }
     return fc(observed), fc(missing), coverage
 
 
-def _download(url, path, *, min_interval=1.1, timeout=70):
+def _download(url, path, *, min_interval=1.1, timeout=70, lock_timeout=-1):
     """Single-user public-data requests, with persistent raw cache and no proxy."""
     global LAST_REQUEST
     path = Path(path)
     if path.exists() and path.stat().st_size:
         return path.read_bytes(), True
-    with HTTP_LOCK:
+    if not HTTP_LOCK.acquire(timeout=lock_timeout):
+        raise TimeoutError("Public data request lock is busy.")
+    try:
         time.sleep(max(0, LAST_REQUEST + min_interval - time.monotonic()))
         response = requests.get(url, timeout=timeout, headers={
             "User-Agent": "ResilienceGISResearch/1.0 (local educational GIS; OSM ODbL attribution)",
@@ -140,6 +162,8 @@ def _download(url, path, *, min_interval=1.1, timeout=70):
         tmp.write_bytes(response.content)
         tmp.replace(path)
         return response.content, False
+    finally:
+        HTTP_LOCK.release()
 
 
 class NationalGISEngine(GISEngine):
@@ -169,6 +193,7 @@ class NationalGISManager:
             self.cache_dirs.append(Path(fallback_cache_dir))
         self._engines = {}
         self._lock = threading.RLock()
+        self._overview_lock = threading.Lock()
         self._admin = None
 
     def _cache_folder(self, area_id):
@@ -541,25 +566,33 @@ class NationalGISManager:
         write_json(folder / "osm_acquisition.json", records)
         return paths
 
-    def _terrain(self, folder, bounds, extent):
-        """Actual Terrain Tiles DEM; never substitute an unrelated local raster."""
-        import rasterio
+    def _terrain_mosaic(self, extent, *, deadline=None, max_tiles=None):
+        """Collect only the Terrain Tiles overlapping an extent and its halo."""
         from rasterio.transform import from_bounds
-        from rasterio.warp import calculate_default_transform, reproject, Resampling
-        west,south,east,north = bounds
         zoom=12; total=2**zoom
         def tile(lon,lat):
             return int((lon+180)/360*total), int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*total)
         # A source halo keeps the resampling and slope neighborhood valid at the data edge.
         padded = geometry_transform(TO_LL.transform, box(*extent.buffer(120).bounds)).bounds
         left,top=tile(padded[0],padded[3]);right,bottom=tile(padded[2],padded[1])
+        tile_count = (right-left+1)*(bottom-top+1)
+        if max_tiles is not None and tile_count > max_tiles:
+            return None, None, None, {"requested_tiles": tile_count, "status": "extent_limit"}
         mosaic=np.full(((bottom-top+1)*256,(right-left+1)*256),np.nan,dtype="float32")
         failed_tiles = []
         for x in range(left,right+1):
             for y in range(top,bottom+1):
-                path=self.data_dir/"terrain_tiles"/str(zoom)/str(x)/f"{y}.png"
+                relative = Path("terrain_tiles")/str(zoom)/str(x)/f"{y}.png"
+                path = next((directory/relative for directory in self.cache_dirs if (directory/relative).is_file()),
+                            self.data_dir/relative)
                 try:
-                    raw,_=_download(f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom}/{x}/{y}.png",path,min_interval=.25,timeout=20)
+                    options = {"min_interval": .25, "timeout": 20}
+                    if deadline is not None and not path.is_file():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= .3:
+                            raise TimeoutError("Overview terrain download budget exhausted.")
+                        options.update(timeout=min(2, remaining/2), lock_timeout=0)
+                    raw,_=_download(f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom}/{x}/{y}.png",path,**options)
                     with Image.open(io.BytesIO(raw)) as image:
                         rgb=np.asarray(image.convert("RGB"),dtype=np.float32)
                     if rgb.shape != (256, 256, 3):
@@ -568,20 +601,149 @@ class NationalGISManager:
                     failed_tiles.append({"z": zoom, "x": x, "y": y, "error": type(exc).__name__})
                     continue
                 mosaic[(y-top)*256:(y-top+1)*256,(x-left)*256:(x-left+1)*256]=rgb[:,:,0]*256+rgb[:,:,1]+rgb[:,:,2]/256-32768
-        acquisition = {"requested_tiles": (right-left+1)*(bottom-top+1), "failed_tiles": failed_tiles,
+        acquisition = {"requested_tiles": tile_count, "failed_tiles": failed_tiles,
                        "source_halo_m": 120}
         if not np.isfinite(mosaic).any():
-            terrain, missing, coverage = terrain_cells(extent)
-            coverage.update(acquisition)
-            return None, None, None, terrain, missing, coverage, None
+            return None, None, None, acquisition
         half=20037508.342789244;tile_width=half*2/total
         src_bounds=(-half+left*tile_width,half-(bottom+1)*tile_width,-half+(right+1)*tile_width,half-top*tile_width)
         src_transform=from_bounds(*src_bounds,mosaic.shape[1],mosaic.shape[0])
+        return mosaic, src_transform, src_bounds, acquisition
+
+    @staticmethod
+    def _terrain_dem(mosaic, src_transform, src_bounds):
+        from rasterio.warp import calculate_default_transform, reproject, Resampling
         transform,width,height=calculate_default_transform(3857,CRS,mosaic.shape[1],mosaic.shape[0],*src_bounds,resolution=30)
         dem=np.full((height,width),np.nan,dtype="float32")
         reproject(mosaic,dem,src_transform=src_transform,src_crs=3857,dst_transform=transform,dst_crs=CRS,
                   src_nodata=np.nan,dst_nodata=np.nan,resampling=Resampling.bilinear)
         slope, _ = dem_gradients(dem, abs(transform.a), abs(transform.e))
+        return dem, slope, transform
+
+    def _district_terrain(self, county_code, extent, *, download_seconds=8):
+        """Return a county display grid separately from its local planning graph."""
+        if not county_code or not str(county_code).isdigit():
+            return None
+        cache_name = Path("overview") / f"{county_code}.json"
+        for directory in self.cache_dirs:
+            try:
+                payload = json.loads((directory/cache_name).read_text(encoding="utf8"))
+                if payload["version"] == OVERVIEW_VERSION and payload["boundary_version"] == ADMIN_FILENAME:
+                    return payload
+            except (OSError, KeyError, ValueError):
+                pass
+
+        left, bottom, right, top = extent.bounds
+        grid_m = next((size for size in (100, 200)
+                       if (math.ceil(right/size)-math.floor(left/size))
+                       * (math.ceil(top/size)-math.floor(bottom/size)) <= OVERVIEW_MAX_CELLS), None)
+        if grid_m is None or not self._overview_lock.acquire(blocking=False):
+            return None
+        try:
+            deadline = None if download_seconds is None else time.monotonic()+download_seconds
+            mosaic, source_transform, source_bounds, acquisition = self._terrain_mosaic(
+                extent, deadline=deadline, max_tiles=OVERVIEW_MAX_TILES)
+            if mosaic is None:
+                return None
+            _, slope, transform = self._terrain_dem(mosaic, source_transform, source_bounds)
+            terrain, missing, coverage = terrain_cells(extent, slope, transform, grid_size_m=grid_m)
+            if coverage["coverage_pct"] < 85:
+                return None
+            coverage.update(acquisition, scope="district")
+            payload = {"version": OVERVIEW_VERSION, "boundary_version": ADMIN_FILENAME,
+                       "county_code": county_code, "terrain": terrain, "terrain_missing": missing,
+                       "terrain_coverage": coverage}
+            if coverage["status"] == "complete":
+                path = self.data_dir/cache_name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                temporary = path.with_suffix(".tmp")
+                write_json(temporary, payload)
+                temporary.replace(path)
+            return payload
+        finally:
+            self._overview_lock.release()
+
+    def district_overview(self, area_id):
+        """Cartography of the primary county, or its observed local collection."""
+        engine = self.get_engine(area_id)
+        data = engine.bootstrap()
+        layers = data["layers"]
+        districts = layers.get("district", fc())["features"]
+        if engine is self.default_engine:
+            return {"name": data.get("area_name", "동작구"), "bounds": data["bounds"], "scope": "district",
+                    "terrain_grid_m": 100, "terrain_coverage": data.get("terrain_coverage"),
+                    "layers": {key: layers.get(key, fc()) for key in
+                               ("district", "dongs", "prices", "terrain", "terrain_missing", "analysis")}}
+
+        extent_ll = shape(layers["collection_extent"]["features"][0]["geometry"])
+        lat, lon = data["center"]
+        center = Point(lon, lat)
+        shapes = [(feature, shape(feature["geometry"])) for feature in districts]
+        primary = max(shapes, key=lambda item: (
+            item[1].covers(center), item[1].intersection(extent_ll).area), default=None)
+        payload = None
+        if primary:
+            county, district = primary
+            county_code = county["properties"].get("county_code")
+            extent = geometry_transform(TO_XY.transform, district)
+            payload = self._district_terrain(county_code, extent)
+        if payload and self._admin is not None:
+            scope = "district"
+            mask = district
+            dongs = []
+            for row in self._admin[self._admin["sgg"].astype(str) == str(county_code)].itertuples(index=False):
+                name = str(row.adm_nm)
+                dongs.append(feat(mapping(row.geometry), {"name": name.rsplit(" ", 1)[-1], "adm_full_name": name,
+                             "adm_cd": str(row.adm_cd), "county_code": str(county_code),
+                             "kind": "administrative_boundary", "boundary_verified": True}))
+            name = county["properties"]["name"]
+            prices = [feat(county["geometry"], item["properties"])
+                      for item in layers.get("prices", fc())["features"]
+                      if str(item["properties"].get("county_code")) == str(county_code)]
+            district_features = [county]
+        else:
+            scope = "collection"
+            county_mask = unary_union([geometry for _, geometry in shapes]).intersection(extent_ll)
+            mask = extent_ll if county_mask.is_empty or county_mask.area == 0 else county_mask
+            name = data.get("area_name", "선택지역")
+            district_features = clip_overview_features(districts, mask)
+            dongs = clip_overview_features(layers.get("dongs", fc())["features"], mask)
+            prices = clip_overview_features(layers.get("prices", fc())["features"], mask)
+            terrain = clip_overview_features(layers.get("terrain", fc())["features"], mask)
+            missing = clip_overview_features(layers.get("terrain_missing", fc())["features"], mask)
+            observed_fraction = sum(shape(item["geometry"]).area
+                                    * item["properties"].get("sample_coverage_pct", 100)/100
+                                    for item in terrain) / mask.area
+            coverage = {**data.get("terrain_coverage", {}), "scope": "collection",
+                        "observed_grid_cells": len(terrain), "coverage_pct": min(100, round(observed_fraction*100, 2)),
+                        "missing_grid_cells": sum(item["properties"].get("terrain_status") == "missing"
+                                                  for item in missing),
+                        "partial_grid_cells": sum(item["properties"].get("terrain_status") == "partial"
+                                                  for item in missing)}
+            coverage["total_grid_cells"] = len(terrain) + coverage["missing_grid_cells"]
+            payload = {"terrain": fc(terrain), "terrain_missing": fc(missing), "terrain_coverage": coverage}
+
+        for feature in dongs:
+            label = shape(feature["geometry"]).representative_point()
+            feature["properties"].update(label_lon=label.x, label_lat=label.y)
+        west, south, east, north = mask.bounds
+        return {"name": name, "bounds": [[south, west], [north, east]], "scope": scope,
+                "terrain_grid_m": payload["terrain_coverage"].get("grid_size_m", 100),
+                "terrain_coverage": payload["terrain_coverage"],
+                "layers": {"district": fc(district_features), "dongs": fc(dongs), "prices": fc(prices),
+                           "terrain": payload["terrain"], "terrain_missing": payload["terrain_missing"]}}
+
+    def _terrain(self, folder, bounds, extent):
+        """Actual Terrain Tiles DEM; never substitute an unrelated local raster."""
+        import rasterio
+        west,south,east,north = bounds
+        mosaic, src_transform, src_bounds, acquisition = self._terrain_mosaic(extent)
+        if mosaic is None:
+            terrain, missing, coverage = terrain_cells(extent)
+            coverage.update(acquisition)
+            return None, None, None, terrain, missing, coverage, None
+        dem, slope, transform = self._terrain_dem(mosaic, src_transform, src_bounds)
+        height, width = dem.shape
         for filename,arr in [("terrain_dem_30m_epsg5179.tif",dem),("terrain_slope_30m_epsg5179.tif",slope)]:
             with rasterio.open(folder/filename,"w",driver="GTiff",width=width,height=height,count=1,
                                dtype="float32",crs=f"EPSG:{CRS}",transform=transform,nodata=np.nan,compress="deflate") as out:
@@ -594,7 +756,7 @@ class NationalGISManager:
         c0,r0=~src_transform*(wx,ny);c1,r1=~src_transform*(ex,sy)
         c0,r0=max(0,int(math.floor(c0))),max(0,int(math.floor(r0)))
         c1,r1=min(mosaic.shape[1],int(math.ceil(c1))),min(mosaic.shape[0],int(math.ceil(r1)))
-        crop=mosaic[r0:r1,c0:c1];dy,dx=np.gradient(crop,tile_width/256,tile_width/256)
+        crop=mosaic[r0:r1,c0:c1];dy,dx=np.gradient(crop,abs(src_transform.e),src_transform.a)
         sl=np.arctan(np.hypot(dx,dy));aspect=np.arctan2(-dx,dy)
         illumination=np.sin(math.radians(45))*np.cos(sl)+np.cos(math.radians(45))*np.sin(sl)*np.cos(math.radians(315)-aspect)
         gray=np.nan_to_num(np.clip(illumination*210+30,0,255)).astype("uint8")

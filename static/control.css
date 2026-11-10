@@ -59,6 +59,16 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
 .map-legend .site-address strong{margin:0!important;color:#304454;font-size:10px}
 .site-address>span>span,.site-address small{display:block;color:#607a8c;overflow-wrap:anywhere}
 .site-address small{font-variant-numeric:tabular-nums;font-size:9px}
+.map-scope-caption{margin:0 0 12px;color:#344956;font-size:11px;font-weight:700}
+.analysis-mode #map[data-scope="district"] ~ .map-legend .site-address-list{max-height:250px}
+.canvas-actions #fit-analysis[aria-pressed="true"],.canvas-actions #fit-collection[aria-pressed="true"]{color:#244964;font-weight:700}
+#fit-collection[hidden]{display:none}
+@media(max-width:560px){
+ .analysis-mode #map[data-scope="district"] ~ .map-legend .site-address-list{max-height:112px}
+ .analysis-mode .canvas-actions #fit-analysis[aria-pressed]{display:inline-block}
+ .analysis-mode .canvas-actions #fit-collection:not([hidden]){white-space:nowrap;font-size:9px;padding-inline:3px}
+ .analysis-mode .canvas-actions #focus-selection{display:none}
+}
 @media(max-width:560px){
  .map-scenarios{top:8px;left:8px}
  .map-scenarios button{height:23px;padding:0 7px;font-size:10px}
