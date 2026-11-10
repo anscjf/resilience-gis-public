@@ -160,7 +160,7 @@ jobs:
               options = json.load(response)
           assert any(place['kind'] == 'welfare' for place in options['destinations'])
           payload = dict(area_id='dongjak', origin_id='demand_01', destination_id='cau_hospital',
-                         hub_ids=['hub_01', 'hub_13', 'hub_16'], condition='heat')
+                         hub_ids=['hub_01', 'hub_13', 'hub_16'], condition='heat', journey_transit_mode='bus')
           request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
                                           headers={'Content-Type': 'application/json'})
           with urllib.request.urlopen(request, timeout=60) as response:
@@ -176,6 +176,26 @@ jobs:
           for route, expected in zip(routes, (28.254, 15.107, 17.664)):
               assert abs(route['metrics']['total_min'] - expected) < 0.005
           print(json.dumps([route['metrics'] for route in routes]))
+          examples = [
+              ('dongjak', 'cau_hospital', ['hub_01', 'hub_13', 'hub_16']),
+              ('area_9c21b603a533', 'destination_6', ['hub_01', 'hub_02', 'hub_03']),
+              ('area_4c43b50925db', 'destination_8', ['hub_01', 'hub_02', 'hub_03']),
+          ]
+          for area, destination, hubs in examples:
+              with urllib.request.urlopen(f'{base}/api/journeys/{area}/options', timeout=90) as response:
+                  assert json.load(response)['available_transit_modes'] == ['bus', 'rail']
+              payload = dict(area_id=area, origin_id='demand_01', destination_id=destination,
+                             hub_ids=hubs, condition='normal', journey_transit_mode='mixed')
+              request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
+                                              headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=90) as response:
+                  routes = json.load(response)['routes']
+              assert all(route['status'] == 'ok' and route['segments']['features'] for route in routes), (area, routes)
+              assert set(routes[0]['transit_modes']) == {'bus', 'rail'}
+              assert routes[0]['metrics']['transfers'] == 1
+              assert [route['metrics']['outdoor_wait_min'] for route in routes] == [7, 8, 0]
+              assert [route['metrics']['indoor_wait_min'] for route in routes] == [5, 0, 8]
+              print(json.dumps({'area': area, 'times': [route['metrics']['total_min'] for route in routes]}))
           PY
 
       - name: Verify saved areas under free-instance memory limit

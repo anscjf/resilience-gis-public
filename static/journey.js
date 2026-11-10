@@ -6,6 +6,9 @@
     drt: {label: 'DRT 단독', color: '#96533a', dash: '13 5'},
     hub_drt: {label: 'Hub·DRT 연계', color: '#176d65', dash: '5 4'},
   };
+  const transitModes = {combined: '버스·지하철 통합', bus: '버스', rail: '지하철', mixed: '버스·지하철 환승'};
+  const railColor = '#69568e';
+  const sequenceOnly = feature => ['stop_sequence', 'station_sequence'].includes(feature.properties?.geometry_basis);
   const conditions = {normal: '평상시', heat: '폭염', ice: '결빙'};
   const mobility = {standard: '일반 보행', slow: '느린 보행', wheelchair: '휠체어 조건'};
   const stages = {
@@ -15,14 +18,15 @@
     transfer: ['환', '환승'], wait: ['대', '대기'], indoor_wait: ['실', '실내 대기'],
     outdoor_wait: ['외', '실외 대기'],
   };
-  const modes = {walk: '보행', drt: 'DRT', bus: '버스', rail: '철도',
+  const modes = {walk: '보행', drt: 'DRT', bus: '버스', rail: '지하철',
     indoor_wait: '실내 대기', outdoor_wait: '실외 대기'};
   const legLabels = {
     walk_to_hub: 'Hub까지 보행', walk_to_pickup: '승차 지점까지 보행', walk_to_destination: '시설까지 보행',
-    walk_to_stop: '정류소까지 보행', transfer_walk: '환승 보행', walk_from_stop: '시설까지 보행',
+    walk_to_stop: '승차 지점까지 보행', transfer_walk: '환승 보행', station_transfer: '역사 내 환승', walk_from_stop: '시설까지 보행',
   };
   const settingFields = ['heat_speed_factor', 'ice_restriction', 'ice_slope_threshold_deg', 'wheelchair_max_slope_deg'];
-  const tripFields = ['origin_id', 'destination_id', 'condition', 'mobility', 'transit_wait_min', 'drt_wait_min',
+  const tripFields = ['origin_id', 'destination_id', 'condition', 'mobility', 'journey_transit_mode',
+    'transit_wait_min', 'rail_wait_min', 'regional_bus_speed_kmh', 'drt_wait_min',
     'hub_drt_wait_min', 'drt_speed_kmh', 'hub_open'];
   const measurements = [
     ['total_min', '총 이동'], ['walk_min', '보행'], ['in_vehicle_min', '차내'],
@@ -51,6 +55,7 @@
             <label>출발 표본<select name="origin_id" required></select></label>
             <label>목적 시설<select name="destination_id" required></select></label>
             <label>기후<select name="condition">${options(conditions)}</select></label>
+            <label>대중교통 기준<select name="journey_transit_mode">${options(transitModes)}</select></label>
             <button class="journey-run" type="submit">여정 비교</button>
           </div>
           <details class="journey-settings">
@@ -58,6 +63,8 @@
             <div class="journey-settings-fields">
               <label>보행 유형<select name="mobility">${options(mobility)}</select></label>
               <label>버스 승차당 대기(분)<input name="transit_wait_min" type="number" required min="0" max="90" step="0.5" value="7"></label>
+              <label>지하철 승차당 대기(분)<input name="rail_wait_min" type="number" required min="0" max="90" step="0.5" value="5"></label>
+              <label title="구간 운행시간 자료가 없는 버스에만 적용">미관측 버스 속도(km/h)<input name="regional_bus_speed_kmh" type="number" required min="5" max="60" step="0.5" value="18"></label>
               <label>DRT 단독 대기(분)<input name="drt_wait_min" type="number" required min="0" max="90" step="0.5" value="8"></label>
               <label>Hub·DRT 대기(분)<input name="hub_drt_wait_min" type="number" required min="0" max="90" step="0.5" value="8"></label>
               <label>DRT 평균속도(km/h)<input name="drt_speed_kmh" type="number" required min="5" max="60" step="0.5" value="18"></label>
@@ -88,7 +95,10 @@
     node('.journey-settings').open = false;
     field('condition').value = context.conditions?.condition in conditions ? context.conditions.condition : 'normal';
     field('mobility').value = context.conditions?.mobility in mobility ? context.conditions.mobility : 'standard';
+    field('journey_transit_mode').value = 'combined';
     field('transit_wait_min').value = 7;
+    field('rail_wait_min').value = 5;
+    field('regional_bus_speed_kmh').value = 18;
     field('drt_wait_min').value = 8;
     field('hub_drt_wait_min').value = 8;
     field('drt_speed_kmh').value = 18;
@@ -104,6 +114,16 @@
   function fillOptions() {
     const origin = field('origin_id');
     const destination = field('destination_id');
+    const modeSelect = field('journey_transit_mode');
+    const availableModes = state.catalog?.available_transit_modes;
+    for (const option of modeSelect.options) {
+      const mode = option.value;
+      const unavailable = Array.isArray(availableModes) && mode !== 'combined'
+        && (mode === 'mixed' ? !['bus', 'rail'].every(item => availableModes.includes(item)) : !availableModes.includes(mode));
+      option.disabled = unavailable;
+      option.textContent = transitModes[mode] + (unavailable ? ' · 자료 부족' : '');
+    }
+    if (modeSelect.selectedOptions[0]?.disabled) modeSelect.value = 'combined';
     const origins = state.catalog?.origins || [];
     const destinations = state.catalog?.destinations || [];
     origin.innerHTML = origins.map((item, index) => {
@@ -223,17 +243,21 @@
     const points = featureList(route.stops).map(feature => feature.properties || {})
       .filter(props => props.name && (props.stage !== 'wait' || props.boarding_role));
     const steps = (route.steps || []).map(step => {
-      const label = legLabels[step.stage] || modes[step.mode] || '이동';
-      const routeName = step.mode === 'bus' ? step.route_name || step.route_label : '';
+      const label = step.exposure === 'indoor' && step.mode === 'walk' ? '역사 내 환승'
+        : legLabels[step.stage] || modes[step.mode] || '이동';
+      const routeName = step.route_name || step.route_label;
       return '<li><span>' + esc(routeName ? routeName + ' ' + label : label) + '</span><b>'
         + time(step.time_min) + '</b></li>';
     });
+    const rides = (route.transit_legs || []).map(leg => '<li><strong>'
+      + esc(leg.route_name || modes[leg.mode]) + '</strong><span>' + esc(leg.from) + ' → ' + esc(leg.to) + '</span>'
+      + (leg.timing_label ? '<small>' + esc(leg.timing_label) + '</small>' : '') + '</li>');
     const exposed = route.metrics?.outdoor_min;
     const detail = [finite(exposed) ? '실외 보행·대기 ' + time(exposed) : null,
       finite(route.metrics?.transfers) && route.id === 'transit' ? '환승 ' + route.metrics.transfers + '회' : null]
       .filter(Boolean).join(' · ');
     return '<div class="journey-detail"><strong>' + esc(routes[route.id].label) + '</strong>　'
-      + esc(detail) + (steps.length ? '<ol class="journey-steps">' + steps.join('') + '</ol>' : '')
+      + esc(detail) + (rides.length ? '<ul class="journey-rides">' + rides.join('') + '</ul>' : '') + (steps.length ? '<ol class="journey-steps">' + steps.join('') + '</ol>' : '')
       + (points.length ? '<div class="journey-stops-list">' + points.map(props => '<span><b>'
         + esc(stages[props.boarding_role || props.stage]?.[1] || modes[props.mode] || '경유') + '</b> ' + esc(props.name)
         + '</span>').join('') + '</div>' : '') + '</div>';
@@ -267,8 +291,10 @@
     const directDifference = direct?.status === 'ok' && linked?.status === 'ok'
       ? '<span><b>DRT 단독 대비 Hub·DRT</b> · 전체 ' + timeDifference(linked.metrics.total_min, direct.metrics.total_min)
         + ' · 실외 대기 ' + timeDifference(linked.metrics.outdoor_wait_min, direct.metrics.outdoor_wait_min) + '</span>' : '';
-    const transitBasis = transit?.transit_basis === 'seoul_bus_weekday_observations'
-      ? '<span>서울 버스 · 평일 관측 차내시간 · 최대 1회 환승</span>' : '';
+    const usedTransit = (transit?.transit_legs || []).map(leg => leg.route_name || modes[leg.mode]).filter(Boolean);
+    const basis = transitModes[result.settings?.journey_transit_mode || 'combined'];
+    const transitBasis = '<span>대중교통 기준 <b>' + esc(basis) + '</b>'
+      + (usedTransit.length ? ' · ' + esc(usedTransit.join(' → ')) : '') + '</span>';
     const assumptions = Array.isArray(result.assumptions)
       ? result.assumptions.map(sourceLabel).filter(Boolean) : [];
     const sources = Array.isArray(result.sources) ? result.sources.map(sourceLabel).filter(Boolean) : [];
@@ -360,12 +386,13 @@
       pane: paneName, interactive: false,
       style: feature => {
         const walk = feature.properties?.mode === 'walk';
-        const schematic = feature.properties?.geometry_basis === 'stop_sequence';
+        const rail = feature.properties?.mode === 'rail';
+        const schematic = sequenceOnly(feature);
         return {
-          color: halo ? '#fff' : mode.color,
+          color: halo ? '#fff' : rail ? railColor : mode.color,
           weight: halo ? (walk ? 6 : 9) : walk ? 3 : 5,
           opacity: halo ? .9 : .97,
-          dashArray: halo ? null : walk ? '2 6' : schematic ? '5 7' : compareAll ? mode.dash : null,
+          dashArray: halo ? null : walk ? '2 6' : schematic ? (rail ? '7 5' : '5 7') : compareAll ? mode.dash : null,
           className: halo ? 'journey-path-halo' : 'journey-path journey-path-' + route.id,
         };
       },
@@ -446,13 +473,15 @@
       return '<span><i class="journey-swatch journey-' + route.id + '"></i>'
         + mode.label + ' <b>' + time(route.metrics?.total_min) + '</b> / 실외 대기 ' + time(route.metrics?.outdoor_wait_min) + '</span>';
     }).join('');
-    const schematic = shown.some(route => featureList(route.segments)
-      .some(feature => feature.properties?.geometry_basis === 'stop_sequence'));
+    const displayed = shown.flatMap(route => featureList(route.segments));
+    const schematic = displayed.some(sequenceOnly);
+    const hasRail = displayed.some(feature => feature.properties?.mode === 'rail');
     legend.innerHTML = '<div class="journey-map-head"><strong>' + esc(conditions[result.condition] || result.condition)
       + ' · 시설까지 여정</strong><div><button type="button" data-journey-fit>확대</button>'
       + '<button type="button" data-journey-dismiss aria-label="여정 지도 닫기">닫기</button></div></div>'
       + '<div class="journey-map-key">' + buttons + '<span class="journey-walk-key"><i></i>보행</span>'
-      + (schematic ? '<span class="journey-schematic-key"><i></i>정류소 순서 연결선</span>' : '') + '</div>';
+      + (hasRail ? '<span class="journey-rail-key"><i></i>지하철</span>' : '')
+      + (schematic ? '<span class="journey-schematic-key"><i></i>정류소·역 순서 연결선</span>' : '') + '</div>';
     legend.querySelector('[data-journey-fit]').addEventListener('click', fitMap);
     legend.querySelector('[data-journey-dismiss]').addEventListener('click', () => {
       state.mapVisible = false;

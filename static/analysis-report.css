@@ -163,3 +163,20 @@ h3 { margin-bottom: 6px; font-size: 11pt; line-height: 1.35; }
 
 .journey-report-settings .specs > div { grid-template-columns: 8.8em 1fr; }
 .journey-report-maps figcaption small { display: block; font-weight: 400; color: #526775; }
+
+.journey-report-key .journey-rail { color: #69568e; }
+.journey-report-rides { margin: 3px 0 0; padding: 0; list-style: none; font-size: 8pt; }
+.journey-report-rides li { display: flex; flex-wrap: wrap; gap: 0 8px; padding: 2px 0; border-bottom: 1px solid #e5ebee; }
+
+.source-list a { color: inherit; text-decoration-color: #9badb4; text-underline-offset: 2px; }
+
+.journey-sheet .sheet-header { margin-bottom: 10px; }
+.journey-sheet .block { margin-top: 9px; }
+.journey-sheet .report-table th, .journey-sheet .report-table td { padding-block: 3px; }
+.journey-sheet .note { margin-top: 3px; }
+.journey-sheet .source-list { gap: 4px 13px; font-size: 7.6pt; line-height: 1.38; }
+.journey-sheet .source-list b { font-size: 7.8pt; }
+@media print {
+  .journey-sheet { padding-top: 12mm; }
+  .journey-sheet .journey-report-map { max-height: 37mm; }
+}

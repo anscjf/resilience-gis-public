@@ -103,7 +103,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="4.2.0",
+    version="4.3.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -189,7 +189,10 @@ class JourneyRequest(ClimateConditions):
     hub_drt_wait_min: float = Field(8, ge=0, le=90)
     hub_open: bool = True
     drt_speed_kmh: float = Field(18, ge=5, le=60)
+    journey_transit_mode: Literal['combined', 'bus', 'rail', 'mixed'] = 'combined'
     transit_wait_min: float = Field(7, ge=0, le=90)
+    rail_wait_min: float = Field(5, ge=0, le=90)
+    regional_bus_speed_kmh: float = Field(18, ge=5, le=60)
 
 
 class AreaLoadRequest(BaseModel):
@@ -258,7 +261,7 @@ def health():
         "photo_feature": False,
         "external_ai_key_required": False,
         "features": ['directed_slope_time', 'climate_scenarios', 'bus_shelter_layers', 'weight_sensitivity',
-                     'robust_fixed_sites', 'end_to_end_journeys', 'multi_hub_selection', 'regional_observed_layers'],
+                     'robust_fixed_sites', 'end_to_end_journeys', 'multimodal_transit', 'multi_hub_selection', 'regional_observed_layers'],
         "engine_error": _startup_error,
     }
 

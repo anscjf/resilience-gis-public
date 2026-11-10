@@ -14,7 +14,7 @@
 .journey-panel .journey-form { border-bottom: 1px solid #dde7ed; padding-bottom: 7px; }
 .journey-controls {
   display: grid;
-  grid-template-columns: minmax(120px, 1fr) minmax(160px, 1.3fr) minmax(68px, .45fr) auto;
+  grid-template-columns: minmax(120px, 1fr) minmax(160px, 1.3fr) minmax(68px, .45fr) minmax(120px, .74fr) auto;
   gap: 8px;
   align-items: end;
 }
@@ -270,3 +270,8 @@
   .workspace-footer:has(#open-journey.active) #collection-status { display: none; }
   .workspace-footer #open-journey { white-space: nowrap; }
 }
+
+.journey-rail-key i { width: 12px; border-top: 2px solid #69568e; }
+.journey-rides { list-style: none; margin: 4px 0; padding: 0; }
+.journey-rides li { display: flex; flex-wrap: wrap; gap: 3px 9px; padding: 2px 0; color: #3b5468; }
+.journey-rides small { color: #5f7588; }

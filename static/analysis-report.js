@@ -87,8 +87,8 @@
       <${tag}>${escape(title)}</${tag}>${subtitle ? '<p class="subtitle">' + escape(subtitle) + '</p>' : ''}</header>`;
   }
 
-  function page(index, area, body, count = 3, label = 'Resilience Hub 입지 분석') {
-    return `<article class="sheet">${body}<footer class="sheet-footer"><span>${escape(area)} · ${escape(label)}</span>
+  function page(index, area, body, count = 3, label = 'Resilience Hub 입지 분석', variant = '') {
+    return `<article class="sheet ${variant}">${body}<footer class="sheet-footer"><span>${escape(area)} · ${escape(label)}</span>
       <span>${index} / ${count}</span></footer></article>`;
   }
 
@@ -434,7 +434,10 @@
     return documentMarkup(title, area, stylesheet, page(1, area, overview) + page(2, area, rationale) + page(3, area, audit));
   }
 
-  const journeyNames = {transit: '기존 대중교통 · 버스', drt: 'DRT 단독', hub_drt: 'Hub·DRT 연계'};
+  const journeyNames = {transit: '기존 대중교통', drt: 'DRT 단독', hub_drt: 'Hub·DRT 연계'};
+  const transitChoices = {combined: '버스·지하철 통합', bus: '버스', rail: '지하철', mixed: '버스·지하철 환승'};
+  const transitVehicleNames = {bus: '버스', rail: '지하철'};
+  const schematicJourneyLine = props => props.schematic || ['stop_sequence', 'station_sequence'].includes(props.geometry_basis);
   const journeyColors = {transit: '#3b6589', drt: '#96533a', hub_drt: '#176d65'};
   const journeyPoint = point => Array.isArray(point) && point.length >= 2
     && Number.isFinite(point[0]) && Number.isFinite(point[1]);
@@ -485,10 +488,11 @@
         + '<text x="10" y="146" fill="#465762" font-size="7">' + scaleM + ' m</text>' : '';
     const maps = routes.map((route, index) => {
       const segments = lines[index].map(line => {
-        const {mode, geometry_basis, schematic} = line.properties;
-        const indicative = schematic || geometry_basis === 'stop_sequence';
+        const {mode} = line.properties;
+        const indicative = schematicJourneyLine(line.properties);
+        const color = mode === 'walk' ? '#526775' : mode === 'rail' ? '#69568e' : journeyColors[route.id] || '#526775';
         const dash = mode === 'walk' ? '3 2.5' : indicative ? '6 3' : '';
-        return '<path d="' + path(line.points) + '" stroke="' + (mode === 'walk' ? '#526775' : journeyColors[route.id] || '#526775')
+        return '<path d="' + path(line.points) + '" stroke="' + color
           + '" stroke-width="' + (mode === 'walk' ? '2.4' : '3.6') + '"' + (dash ? ' stroke-dasharray="' + dash + '"' : '') + '/>';
       }).join('');
       const roleOf = stop => stop.properties?.boarding_role || stop.properties?.role || stop.properties?.stage;
@@ -504,12 +508,14 @@
         + segments + '</g>' + transfer + pin(start, 'S', '#354956') + pin(finish, 'D', '#354956') + scaleBar
         + '</svg></figure>';
     }).join('');
-    const schematic = lines.some(items => items.some(item => item.properties.schematic || item.properties.geometry_basis === 'stop_sequence'));
+    const schematic = lines.some(items => items.some(item => schematicJourneyLine(item.properties)));
+    const rail = lines.some(items => items.some(item => item.properties.mode === 'rail'));
     return '<section class="block"><h3>대안별 이동 경로</h3><div class="journey-report-maps">' + maps + '</div>'
       + '<div class="journey-report-key"><span>S 출발</span><span>D 도착</span><span>H Resilience Hub</span><span>● 승하차</span>'
-      + '<span><i class="journey-walk"></i>보행</span><span><i class="journey-transit"></i>대중교통</span>'
+      + '<span><i class="journey-walk"></i>보행</span><span><i class="journey-transit"></i>버스</span>'
+      + (rail ? '<span><i class="journey-rail"></i>지하철</span>' : '')
       + '<span><i class="journey-drt"></i>DRT 단독</span><span><i class="journey-hub"></i>Hub 연계</span></div>'
-      + (schematic ? '<p class="fine">점선 대중교통 구간은 노선의 정류장 순서를 따라 표시했습니다.</p>' : '')
+      + (schematic ? '<p class="fine">대중교통 점선은 정류소 또는 역 순서를 연결한 선입니다.</p>' : '')
       + '</section>';
   }
 
@@ -521,6 +527,17 @@
     const routes = list(result.routes);
     const transit = routes.find(route => route.id === 'transit');
     const base = transit?.status === 'ok' ? transit.metrics : null;
+    const legs = list(transit?.transit_legs);
+    const usedRail = legs.some(leg => leg.mode === 'rail');
+    const modeledBus = legs.some(leg => leg.mode === 'bus' && leg.timing_basis === 'segment_distance_model');
+    const criterion = transitChoices[settings.journey_transit_mode || 'combined'];
+    const lines = legs.map(leg => {
+      const name = leg.route_name || transitVehicleNames[leg.mode] || '대중교통';
+      const from = leg.from || '—', to = leg.to || '—';
+      const time = format(leg.time_min, 1, '분');
+      return '<li><strong>' + escape(name) + '</strong> <span>' + escape(from + ' → ' + to)
+        + '</span> <span class="fine">' + escape([time, leg.timing_label].filter(Boolean).join(' · ')) + '</span></li>';
+    }).join('');
     const min = value => format(value, 1);
     const delta = (value, reference) => {
       if (number(value) === null || number(reference) === null) return '—';
@@ -548,15 +565,17 @@
     });
     const sources = list(result.sources).map(source => {
       const label = typeof source === 'string' ? source : source.name || source.title;
+      const attribution = /ODbL/i.test(source?.license || '') ? 'ODbL · www.openstreetmap.org/copyright' : null;
       const detail = typeof source === 'object' && source
-        ? [source.publisher, source.reference_date || source.reference_year || source.year].filter(Boolean).join(' · ') : '';
-      return label ? '<li><b>' + escape(label) + '</b>' + (detail ? '<span>' + escape(detail) + '</span>' : '') + '</li>' : '';
+        ? [source.publisher, source.reference_date || source.reference_year || source.year, attribution].filter(Boolean).join(' · ') : '';
+      const url = typeof source?.url === 'string' && /^https?:\/\//i.test(source.url) ? source.url : null;
+      const title = url ? '<a href="' + escape(url) + '">' + escape(label) + '</a>' : escape(label);
+      return label ? '<li><b>' + title + '</b>' + (detail ? '<span>' + escape(detail) + '</span>' : '') + '</li>' : '';
     }).filter(Boolean);
     const transitNotes = list(transit?.assumptions);
     const assumptions = [
-      transitNotes[0], transitNotes[1],
-      'DRT는 보행망과 생활도로가 연결되는 지점에서 승하차하며, 차내시간은 차량망 거리와 설정 속도로 산정.',
-      '시설 인근 보행망 접속점까지 계산. 실제 정차 가능 공간과 휠체어 탑승 여건은 현장 확인 대상.',
+      ...transitNotes.slice(0, 2),
+      'DRT 차내시간은 차량망 거리와 설정 속도로 산정. 목적지는 시설 인근 보행망 접속점.',
     ].filter(Boolean);
     const detail = [area, conditions[result.condition], mobilityNames[result.mobility]].filter(Boolean).join(' · ');
     const body = header(1, '접근성 시나리오', title, detail)
@@ -566,19 +585,23 @@
       + table(['대안', '전체', '보행', '차내', '실외 대기', '실내 대기', '전체 차이', '실외 대기 차이'], rows, 'journey-report-times')
       + (base ? '<p class="fine note">표의 차이는 기존 대중교통 기준. 음수는 시간 감소.</p>' : '')
       + directDifference
+      + '<p class="fine note"><b>대중교통 기준</b> · ' + escape(criterion) + '</p>'
+      + (lines ? '<ul class="journey-report-rides">' + lines + '</ul>' : '')
       + notes.map(([label, value]) => '<p class="fine note"><b>' + escape(label) + '</b> · ' + escape(value) + '</p>').join('')
       + '</section><section class="block"><h3>운영 가정</h3>'
       + '<div class="journey-report-settings">' + specs([
-        ['버스 승차 대기', format(settings.transit_wait_min, 1, '분 / 탑승')],
+        ['버스 실외 대기', format(settings.transit_wait_min, 1, '분 / 탑승')],
         ['DRT 속도', format(settings.drt_speed_kmh, 1, ' km/h')],
         ['DRT 단독 대기', format(settings.drt_wait_min, 1, '분')],
         ['Hub 대기', format(settings.hub_drt_wait_min, 1, '분')],
+        ...(usedRail ? [['지하철 실내 대기', format(settings.rail_wait_min, 1, '분 / 탑승')]] : []),
+        ...(modeledBus ? [['버스 추정 속도', format(settings.regional_bus_speed_kmh, 1, ' km/h')]] : []),
       ]) + '</div>' + assumptions.map(value => '<p class="fine note">' + escape(value) + '</p>').join('') + '</section>'
       + (sources.length ? '<section class="block"><h3>자료 출처</h3><ul class="source-list">' + sources.join('') + '</ul></section>' : '');
-    return documentMarkup(title, area, stylesheet, page(1, area, body, 1, title));
+    return documentMarkup(title, area, stylesheet, page(1, area, body, 1, title, 'journey-sheet'));
   }
 
-  const reportCss = '/static/analysis-report.css?v=studio-4.2.0';
+  const reportCss = '/static/analysis-report.css?v=studio-4.3.0';
 
   function documentMarkup(title, area, stylesheet, pages) {
     const css = new URL(reportCss, window.location.href);

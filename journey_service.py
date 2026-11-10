@@ -60,13 +60,14 @@ def route_result(mode, segments=(), stops=(), *, status="ok", reason=None, hub_i
 
     walk_min = total(walk, "time_min")
     ride_min = total(rides, "time_min")
+    outdoor_walk_min = total((part for part in walk if part.get("exposure") != "indoor"), "time_min")
     outdoor_wait = total((p for p in timed if p["mode"] == "outdoor_wait"), "time_min")
     indoor_wait = total((p for p in timed if p["mode"] == "indoor_wait"), "time_min")
     metrics = {
         "total_min": walk_min + ride_min + outdoor_wait + indoor_wait,
         "walk_min": walk_min, "in_vehicle_min": ride_min,
         "wait_min": outdoor_wait + indoor_wait, "outdoor_wait_min": outdoor_wait,
-        "indoor_wait_min": indoor_wait, "outdoor_min": walk_min + outdoor_wait,
+        "indoor_wait_min": indoor_wait, "outdoor_min": outdoor_walk_min + outdoor_wait,
         "walk_m": total(walk, "length_m"), "ride_m": total(rides, "length_m"),
         "transfers": transfers,
     }
@@ -298,8 +299,10 @@ def _walking_graph(gis, bootstrap, area_id, settings):
 
 class JourneyService:
     def options(self, gis, area_id):
+        from journey_transit import available_transit_modes
+
         context = gis.get_candidate_context()
-        return {"area_id": area_id,
+        return {"area_id": area_id, "available_transit_modes": available_transit_modes(gis),
                 "origins": [_place(origin, kind="origin") for origin in context["demand_points"]],
                 "destinations": _destinations(gis),
                 "hubs": [_place(hub, kind="hub") for hub in context["candidates"]]}
@@ -310,7 +313,8 @@ class JourneyService:
         settings = {**DEFAULT_SETTINGS, "area_id": "dongjak", "condition": "normal", "mobility": "standard",
                     "ice_restriction": "north_facing_steep",
                     "drt_wait_min": 8, "hub_drt_wait_min": 8, "hub_open": True,
-                    "drt_speed_kmh": 18, "transit_wait_min": 7, **payload}
+                    "drt_speed_kmh": 18, "journey_transit_mode": "combined", "transit_wait_min": 7,
+                    "rail_wait_min": 5, "regional_bus_speed_kmh": 18, **payload}
         area_id = settings["area_id"]
         options = self.options(gis, area_id)
         origin = next((p for p in options["origins"] if p["id"] == settings["origin_id"]), None)
@@ -326,7 +330,7 @@ class JourneyService:
         routes = [compare_transit(gis, origin, destination, walk, settings),
                   *_drt_routes(gis, origin, destination, [available[hub_id] for hub_id in hub_ids], walk, settings)]
         assumptions = [
-            "전체 이동시간은 보행·차내·실내외 대기의 합이며, 실외 노출시간은 보행과 실외 대기의 합입니다.",
+            "전체 이동시간은 보행·차내·실내외 대기의 합이며, 실외 노출시간은 실외 보행과 실외 대기의 합입니다.",
             "목적지는 시설 대표좌표와 가까운 보행망 접속점입니다. 시설 내부 이동시간은 제외합니다.",
             f"DRT 승·하차 지점은 실제 보행망과 생활도로가 접하는 노드에서 탐색합니다. 출발·도착 접속 보행 {CURB_WALK_LIMIT_M}m, 거점에서 승차 지점까지 {HUB_CURB_WALK_LIMIT_M}m 이내입니다.",
             f"DRT 차내시간은 일방통행을 반영한 차량망의 거리와 설정 속도 {settings['drt_speed_kmh']:g}km/h로 계산합니다. 두 DRT 대안의 대기시간은 설정값입니다.",
