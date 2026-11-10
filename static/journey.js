@@ -7,6 +7,8 @@
     hub_drt: {label: 'Hub·DRT 연계', color: '#176d65', dash: '5 4'},
   };
   const transitModes = {combined: '버스·지하철 통합', bus: '버스', rail: '지하철', mixed: '버스·지하철 환승'};
+  const busWaitPolicies = {published_headway: '노선 배차간격 적용', fixed: '고정 대기 적용'};
+  const busHeadwayPeriods = {weekday_offpeak: '평일 비첨두', weekday_peak: '평일 첨두', holiday: '휴일'};
   const railColor = '#69568e';
   const sequenceOnly = feature => ['stop_sequence', 'station_sequence'].includes(feature.properties?.geometry_basis);
   const conditions = {normal: '평상시', heat: '폭염', ice: '결빙'};
@@ -26,7 +28,7 @@
   };
   const settingFields = ['heat_speed_factor', 'ice_restriction', 'ice_slope_threshold_deg', 'wheelchair_max_slope_deg'];
   const tripFields = ['origin_id', 'destination_id', 'condition', 'mobility', 'journey_transit_mode',
-    'transit_wait_min', 'rail_wait_min', 'regional_bus_speed_kmh', 'drt_wait_min',
+    'bus_wait_policy', 'bus_headway_period', 'transit_wait_min', 'rail_wait_min', 'regional_bus_speed_kmh', 'drt_wait_min',
     'hub_drt_wait_min', 'drt_speed_kmh', 'hub_open'];
   const measurements = [
     ['total_min', '총 이동'], ['walk_min', '보행'], ['in_vehicle_min', '차내'],
@@ -62,7 +64,9 @@
             <summary>보행·운영 가정</summary>
             <div class="journey-settings-fields">
               <label>보행 유형<select name="mobility">${options(mobility)}</select></label>
-              <label>버스 승차당 대기(분)<input name="transit_wait_min" type="number" required min="0" max="90" step="0.5" value="7"></label>
+              <label>버스 대기 기준<select name="bus_wait_policy">${options(busWaitPolicies)}</select></label>
+              <label title="부산 BIMS에 시간대별 배차가 있는 노선에 적용">부산 배차 시간대<select name="bus_headway_period">${options(busHeadwayPeriods)}</select></label>
+              <label title="배차간격이 없는 노선 또는 고정 대기 모드에서 적용">버스 기본 대기(분)<input name="transit_wait_min" type="number" required min="0" max="90" step="0.5" value="7"></label>
               <label>지하철 승차당 대기(분)<input name="rail_wait_min" type="number" required min="0" max="90" step="0.5" value="5"></label>
               <label title="구간 운행시간 자료가 없는 버스에만 적용">미관측 버스 속도(km/h)<input name="regional_bus_speed_kmh" type="number" required min="5" max="60" step="0.5" value="18"></label>
               <label>DRT 단독 대기(분)<input name="drt_wait_min" type="number" required min="0" max="90" step="0.5" value="8"></label>
@@ -96,6 +100,8 @@
     field('condition').value = context.conditions?.condition in conditions ? context.conditions.condition : 'normal';
     field('mobility').value = context.conditions?.mobility in mobility ? context.conditions.mobility : 'standard';
     field('journey_transit_mode').value = 'combined';
+    field('bus_wait_policy').value = 'published_headway';
+    field('bus_headway_period').value = 'weekday_offpeak';
     field('transit_wait_min').value = 7;
     field('rail_wait_min').value = 5;
     field('regional_bus_speed_kmh').value = 18;
@@ -239,6 +245,19 @@
       source?.publisher, source?.reference_date || source?.date || source?.year].filter(Boolean).join(' · ');
   }
 
+  function rideDetails(leg) {
+    const details = [time(leg.time_min), leg.timing_label];
+    if (leg.mode === 'bus') {
+      if (finite(leg.distance_m) && leg.distance_m > 0) details.push(leg.distance_m < 1000 ? Math.round(leg.distance_m) + 'm' : (leg.distance_m / 1000).toFixed(2) + 'km');
+      const range = leg.headway_range_min;
+      if (Array.isArray(range) && range.length === 2 && range.every(finite) && range[0] !== range[1]) {
+        details.push('배차 ' + range.map(value => format.format(value)).join('–') + '분');
+      } else if (finite(leg.headway_min)) details.push('배차 ' + time(leg.headway_min));
+      if (finite(leg.board_wait_min)) details.push('대기 ' + time(leg.board_wait_min) + (leg.wait_label ? ' · ' + leg.wait_label : ''));
+    }
+    return details.filter(Boolean).join(' · ');
+  }
+
   function routeSteps(route) {
     const points = featureList(route.stops).map(feature => feature.properties || {})
       .filter(props => props.name && (props.stage !== 'wait' || props.boarding_role));
@@ -251,7 +270,7 @@
     });
     const rides = (route.transit_legs || []).map(leg => '<li><strong>'
       + esc(leg.route_name || modes[leg.mode]) + '</strong><span>' + esc(leg.from) + ' → ' + esc(leg.to) + '</span>'
-      + (leg.timing_label ? '<small>' + esc(leg.timing_label) + '</small>' : '') + '</li>');
+      + '<small>' + esc(rideDetails(leg)) + '</small></li>');
     const exposed = route.metrics?.outdoor_min;
     const detail = [finite(exposed) ? '실외 보행·대기 ' + time(exposed) : null,
       finite(route.metrics?.transfers) && route.id === 'transit' ? '환승 ' + route.metrics.transfers + '회' : null]
@@ -326,6 +345,7 @@
     for (const name of tripFields) {
       field(name).disabled = running || (['origin_id', 'destination_id'].includes(name) && !ready);
     }
+    field('bus_headway_period').disabled = running || field('bus_wait_policy').value === 'fixed';
     const submit = node('.journey-run');
     submit.disabled = running || !ready || !state.areaId;
     submit.textContent = running ? '계산 중' : '여정 비교';

@@ -313,7 +313,8 @@ class JourneyService:
         settings = {**DEFAULT_SETTINGS, "area_id": "dongjak", "condition": "normal", "mobility": "standard",
                     "ice_restriction": "north_facing_steep",
                     "drt_wait_min": 8, "hub_drt_wait_min": 8, "hub_open": True,
-                    "drt_speed_kmh": 18, "journey_transit_mode": "combined", "transit_wait_min": 7,
+                    "drt_speed_kmh": 18, "journey_transit_mode": "combined", "bus_wait_policy": "published_headway",
+                    "bus_headway_period": "weekday_offpeak", "transit_wait_min": 7,
                     "rail_wait_min": 5, "regional_bus_speed_kmh": 18, **payload}
         area_id = settings["area_id"]
         options = self.options(gis, area_id)

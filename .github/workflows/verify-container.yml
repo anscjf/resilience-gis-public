@@ -160,7 +160,8 @@ jobs:
               options = json.load(response)
           assert any(place['kind'] == 'welfare' for place in options['destinations'])
           payload = dict(area_id='dongjak', origin_id='demand_01', destination_id='cau_hospital',
-                         hub_ids=['hub_01', 'hub_13', 'hub_16'], condition='heat', journey_transit_mode='bus')
+                         hub_ids=['hub_01', 'hub_13', 'hub_16'], condition='heat', journey_transit_mode='bus',
+                         bus_wait_policy='fixed')
           request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
                                           headers={'Content-Type': 'application/json'})
           with urllib.request.urlopen(request, timeout=60) as response:
@@ -185,7 +186,7 @@ jobs:
               with urllib.request.urlopen(f'{base}/api/journeys/{area}/options', timeout=90) as response:
                   assert json.load(response)['available_transit_modes'] == ['bus', 'rail']
               payload = dict(area_id=area, origin_id='demand_01', destination_id=destination,
-                             hub_ids=hubs, condition='normal', journey_transit_mode='mixed')
+                             hub_ids=hubs, condition='normal', journey_transit_mode='mixed', bus_wait_policy='fixed')
               request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
                                               headers={'Content-Type': 'application/json'})
               with urllib.request.urlopen(request, timeout=90) as response:
@@ -196,6 +197,27 @@ jobs:
               assert [route['metrics']['outdoor_wait_min'] for route in routes] == [7, 8, 0]
               assert [route['metrics']['indoor_wait_min'] for route in routes] == [5, 0, 8]
               print(json.dumps({'area': area, 'times': [route['metrics']['total_min'] for route in routes]}))
+              if area == 'dongjak':
+                  continue
+              payload['bus_wait_policy'] = 'published_headway'
+              request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
+                                              headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=90) as response:
+                  operating = json.load(response)
+              transit = operating['routes'][0]
+              bus = next(leg for leg in transit['transit_legs'] if leg['mode'] == 'bus')
+              assert all(route['status'] == 'ok' for route in operating['routes'])
+              assert bus['wait_basis'] == 'published_headway_half' and bus['distance_m'] > 0
+              assert abs(bus['headway_min'] / 2 - bus['board_wait_min']) < 0.002
+              assert transit['metrics']['outdoor_wait_min'] == bus['board_wait_min']
+              assert bus['wait_source_id'] in [source.get('id') for source in operating['sources']]
+              if area == 'area_4c43b50925db':
+                  assert bus['geometry_basis'] == 'official_route_shape' and bus['distance_basis'] == 'bims_route_shape'
+                  assert bus['timing_basis'] == 'published_first_last_time_difference'
+                  assert abs(bus['distance_m'] - 809.3) < 0.2 and bus['time_min'] == 2.5
+                  assert bus['headway_min'] == 8 and bus['board_wait_min'] == 4
+              print(json.dumps({'area': area, 'distance_m': bus['distance_m'], 'timing_basis': bus['timing_basis'],
+                                'headway_min': bus['headway_min'], 'wait_min': bus['board_wait_min']}))
           PY
 
       - name: Verify saved areas under free-instance memory limit

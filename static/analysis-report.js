@@ -436,6 +436,7 @@
 
   const journeyNames = {transit: '기존 대중교통', drt: 'DRT 단독', hub_drt: 'Hub·DRT 연계'};
   const transitChoices = {combined: '버스·지하철 통합', bus: '버스', rail: '지하철', mixed: '버스·지하철 환승'};
+  const busHeadwayPeriods = {weekday_offpeak: '평일 비첨두', weekday_peak: '평일 첨두', holiday: '휴일'};
   const transitVehicleNames = {bus: '버스', rail: '지하철'};
   const schematicJourneyLine = props => props.schematic || ['stop_sequence', 'station_sequence'].includes(props.geometry_basis);
   const journeyColors = {transit: '#3b6589', drt: '#96533a', hub_drt: '#176d65'};
@@ -519,6 +520,18 @@
       + '</section>';
   }
 
+  function journeySources(records) {
+    const bimsTopics = {
+      busan_bims_route_stops: '정류소', busan_bims_route_shapes: '운행선형',
+      busan_bims_route_headways: '배차', busan_bims_stop_first_last: '첫·막차 시각',
+    };
+    const bims = records.filter(source => Object.hasOwn(bimsTopics, source?.id));
+    if (bims.length < 2) return records;
+    const primary = bims.find(source => source.id === 'busan_bims_route_shapes') || bims[0];
+    const grouped = {...primary, name: '부산 BIMS ' + bims.map(source => bimsTopics[source.id]).join('·')};
+    return records.flatMap(source => source === bims[0] ? [grouped] : bims.includes(source) ? [] : [source]);
+  }
+
   function renderJourney({result, areaName, roads}, stylesheet) {
     const area = areaName || result.area_id;
     const settings = result.settings || {};
@@ -531,12 +544,25 @@
     const usedRail = legs.some(leg => leg.mode === 'rail');
     const modeledBus = legs.some(leg => leg.mode === 'bus' && leg.timing_basis === 'segment_distance_model');
     const criterion = transitChoices[settings.journey_transit_mode || 'combined'];
+    const fixedBusWait = settings.bus_wait_policy === 'fixed';
+    const usesBus = legs.some(leg => leg.mode === 'bus');
+    const usesFixedBusWait = legs.some(leg => leg.mode === 'bus' && leg.wait_basis !== 'published_headway_half');
+    const busanBoarding = legs.find(leg => leg.city === 'busan' && leg.wait_basis === 'published_headway_half' && leg.headway_period);
+    const appliedBusanPeriod = busHeadwayPeriods[busanBoarding?.headway_period];
     const lines = legs.map(leg => {
       const name = leg.route_name || transitVehicleNames[leg.mode] || '대중교통';
       const from = leg.from || '—', to = leg.to || '—';
-      const time = format(leg.time_min, 1, '분');
+      const detail = [format(leg.time_min, 1, '분'), leg.timing_label];
+      if (leg.mode === 'bus') {
+        if (number(leg.distance_m) > 0) detail.push(leg.distance_m < 1000 ? format(leg.distance_m, 0, 'm') : format(leg.distance_m / 1000, 2, 'km'));
+        const range = list(leg.headway_range_min);
+        if (range.length === 2 && range.every(value => number(value) !== null) && range[0] !== range[1]) {
+          detail.push('배차 ' + range.map(value => format(value, 1)).join('–') + '분');
+        } else if (number(leg.headway_min) !== null) detail.push('배차 ' + format(leg.headway_min, 1, '분'));
+        if (number(leg.board_wait_min) !== null) detail.push('대기 ' + format(leg.board_wait_min, 1, '분'));
+      }
       return '<li><strong>' + escape(name) + '</strong> <span>' + escape(from + ' → ' + to)
-        + '</span> <span class="fine">' + escape([time, leg.timing_label].filter(Boolean).join(' · ')) + '</span></li>';
+        + '</span> <span class="fine">' + escape(detail.filter(Boolean).join(' · ')) + '</span></li>';
     }).join('');
     const min = value => format(value, 1);
     const delta = (value, reference) => {
@@ -563,7 +589,7 @@
       if (route.hub_id) return [[label, '거점 ' + shortId(route.hub_id) + '번 · ' + (settings.hub_open ? '실내 대기' : '실외 대기')]];
       return [];
     });
-    const sources = list(result.sources).map(source => {
+    const sources = journeySources(list(result.sources)).map(source => {
       const label = typeof source === 'string' ? source : source.name || source.title;
       const attribution = /ODbL/i.test(source?.license || '') ? 'ODbL · www.openstreetmap.org/copyright' : null;
       const detail = typeof source === 'object' && source
@@ -590,18 +616,22 @@
       + notes.map(([label, value]) => '<p class="fine note"><b>' + escape(label) + '</b> · ' + escape(value) + '</p>').join('')
       + '</section><section class="block"><h3>운영 가정</h3>'
       + '<div class="journey-report-settings">' + specs([
-        ['버스 실외 대기', format(settings.transit_wait_min, 1, '분 / 탑승')],
+        ...(usesFixedBusWait ? [[fixedBusWait ? '버스 고정 대기' : '버스 기본 대기',
+          format(settings.transit_wait_min, 1, '분 / 탑승')]] : []),
         ['DRT 속도', format(settings.drt_speed_kmh, 1, ' km/h')],
         ['DRT 단독 대기', format(settings.drt_wait_min, 1, '분')],
         ['Hub 대기', format(settings.hub_drt_wait_min, 1, '분')],
+        ...(appliedBusanPeriod ? [['부산 배차 시간대', appliedBusanPeriod]] : []),
         ...(usedRail ? [['지하철 실내 대기', format(settings.rail_wait_min, 1, '분 / 탑승')]] : []),
         ...(modeledBus ? [['버스 추정 속도', format(settings.regional_bus_speed_kmh, 1, ' km/h')]] : []),
-      ]) + '</div>' + assumptions.map(value => '<p class="fine note">' + escape(value) + '</p>').join('') + '</section>'
+      ]) + '</div>'
+      + (usesBus && !fixedBusWait ? '<p class="fine note">공개 배차간격의 절반을 대기로 적용. 범위는 중간값 사용.</p>' : '')
+      + assumptions.map(value => '<p class="fine note">' + escape(value) + '</p>').join('') + '</section>'
       + (sources.length ? '<section class="block"><h3>자료 출처</h3><ul class="source-list">' + sources.join('') + '</ul></section>' : '');
     return documentMarkup(title, area, stylesheet, page(1, area, body, 1, title, 'journey-sheet'));
   }
 
-  const reportCss = '/static/analysis-report.css?v=studio-4.3.0';
+  const reportCss = '/static/analysis-report.css?v=studio-4.4.0';
 
   function documentMarkup(title, area, stylesheet, pages) {
     const css = new URL(reportCss, window.location.href);
