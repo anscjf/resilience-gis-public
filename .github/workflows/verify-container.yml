@@ -130,6 +130,10 @@ jobs:
           assert robust['selected_ids'] == ['hub_01', 'hub_13', 'hub_16']
           assert [robust['scenarios'][s]['covered_sample_points'] for s in ('normal', 'heat', 'ice')] == [10, 8, 7]
           assert abs(robust['worst_weighted_coverage_pct'] - 35.597956) < 0.000001
+          cross = result['cross_comparison']
+          assert [row['id'] for row in cross['rows']] == ['normal', 'heat', 'ice', 'robust']
+          assert all(row['selection_audit']['matches'] for row in cross['rows'])
+          assert fixed['selection_evidence']['swaps_checked'] == 75
           print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
           PY
 

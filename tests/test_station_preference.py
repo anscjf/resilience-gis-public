@@ -75,3 +75,24 @@ class StationPreferenceTests(unittest.TestCase):
         self.assertEqual(chosen["station_buffer_preference"]["eligible_candidate_count"], 1)
         self.assertFalse(prepared["candidates"][2]["station_buffer_preference_eligible"])
         self.assertLess(result["gain_vs_normal_pp"], 0)
+        evidence = result["selection_evidence"]
+        self.assertEqual(evidence["decision"], "eligible_outside_count")
+        self.assertEqual(evidence["rival"]["selected_ids"], ["a"])
+        self.assertEqual(evidence["delta"]["eligible_outside_count"], 1)
+        self.assertLess(evidence["delta"]["worst_weighted_coverage_pct"], 0)
+        self.assertTrue(evidence["selected_preferred"])
+
+    def test_swap_evidence_does_not_claim_heuristic_selection_beats_a_better_rival(self):
+        def score_batch(batch):
+            return ((float(columns[0]),) for columns in batch)
+
+        def describe(columns):
+            return {"selected_ids": [str(columns[0])], "objective_score": float(columns[0])}
+
+        evidence = PlanningService._site_swap_evidence(
+            (0,), (0, 1, 2), score_batch, 1, ("objective_score", "candidate_order_tie_break"), describe, False)
+        self.assertEqual(evidence["swaps_checked"], 2)
+        self.assertEqual(evidence["rival"]["selected_ids"], ["2"])
+        self.assertEqual(evidence["delta"]["objective_score"], -2)
+        self.assertFalse(evidence["selection_verified"])
+        self.assertFalse(evidence["selected_preferred"])

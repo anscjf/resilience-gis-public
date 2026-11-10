@@ -27,6 +27,7 @@ from urban_support_data import get_support_layers
 
 KEYS = ('demand', 'access_gap', 'slope', 'price', 'vehicle')
 NAMES = {'normal': '평상시', 'heat': '폭염 속도 조건', 'ice': '결빙 경로 조건'}
+SEARCH_AUDIT_KEYS = ('algorithm', 'verified', 'combinations_total', 'combinations_checked')
 ROBUST_FORMULA = '동일 거점 조합의 세 기후조건별 가중 표본 도달률 중 최솟값을 최대화'
 
 
@@ -212,8 +213,48 @@ class PlanningService:
         search = {'combinations_total': total, 'combinations_checked': checked_count,
                   'algorithm': 'exact' if verified else 'greedy_swap', 'verified': verified,
                   'tied_best_count': tied_best_count if verified else None,
-                  'tied_best_checked_count': tied_best_count}
+                  'tied_best_checked_count': tied_best_count, 'best_objective_value': best_rank[objective_index]}
         return best_columns, search, total_score / checked_count
+
+    @staticmethod
+    def _site_swap_evidence(selected, ordered_columns, score_batch, chunk_size, rank_fields, describe, verified):
+        """Check every one-site replacement using the same rank as the selection."""
+        priority = {candidate: i for i, candidate in enumerate(ordered_columns)}
+        unselected = set(ordered_columns).difference(selected)
+        swaps = (tuple(sorted((set(selected) - {old}) | {new}, key=priority.__getitem__))
+                 for old in selected for new in unselected)
+        swaps_checked = 0
+        rival = rival_rank = None
+        for batch in combination_batches(swaps, chunk_size):
+            for columns, metrics in zip(batch, score_batch(batch)):
+                rank = (*metrics, tuple(-priority[i] for i in columns))
+                if rival_rank is None or rank > rival_rank:
+                    rival, rival_rank = columns, rank
+            swaps_checked += len(batch)
+        selected_metrics = describe(selected)
+        result = {'scope': 'best_one_site_swap', 'selection_verified': verified, 'swaps_checked': swaps_checked,
+                  'selected': selected_metrics, 'rival': None, 'decision': 'no_swap_available',
+                  'selected_preferred': None, 'removed_candidate_id': None, 'added_candidate_id': None,
+                  'delta': {}}
+        if rival is None:
+            return result
+        current_metrics, = score_batch([selected])
+        current_rank = (*current_metrics, tuple(-priority[i] for i in selected))
+        deciding_index = next(i for i, (a, b) in enumerate(zip(current_rank, rival_rank)) if a != b)
+        rival_metrics = describe(rival)
+        selected_ids, rival_ids = selected_metrics['selected_ids'], rival_metrics['selected_ids']
+        delta = {key: selected_metrics[key] - rival_metrics[key] for key in rank_fields
+                 if selected_metrics.get(key) is not None and rival_metrics.get(key) is not None}
+        if 'weighted_contributions' in selected_metrics:
+            delta['weighted_contributions'] = {
+                key: selected_metrics['weighted_contributions'][key] - rival_metrics['weighted_contributions'][key]
+                for key in KEYS
+            }
+        result.update(rival=rival_metrics, decision=rank_fields[deciding_index], selected_preferred=current_rank > rival_rank,
+                      removed_candidate_id=next(site for site in selected_ids if site not in rival_ids),
+                      added_candidate_id=next(site for site in rival_ids if site not in selected_ids),
+                      delta=delta)
+        return result
 
     @staticmethod
     def _covered_by_sets(reach, combinations):
@@ -254,31 +295,51 @@ class PlanningService:
             scenarios = {}
             for condition, mask in reach.items():
                 covered = self._covered_by_sets(mask, np.asarray([columns], dtype=int))[0]
+                covered_weight = float((covered * weights).sum())
                 scenarios[condition] = {
                     'covered_sample_points': int(covered.sum()),
                     'total_sample_points': len(weights),
                     'sample_coverage_pct': 100 * float(covered.mean()),
-                    'weighted_coverage_pct': 100 * float((covered * weights).sum()) / weight_total,
+                    'weighted_coverage_pct': 100 * covered_weight / weight_total,
+                    'covered_sample_weight': covered_weight,
+                    'total_sample_weight': weight_total,
                 }
                 if context.get('demand_weight_basis', {}).get('priority'):
                     scenarios[condition]['covered_priority_origin_count'] = int(
                         (covered & context['priority_origins']).sum())
                     scenarios[condition]['covered_qualifying_origin_count'] = int(
                         (covered & context['qualifying_origins']).sum())
-            worst = min(value['weighted_coverage_pct'] for value in scenarios.values())
+            weighted_rates = [value['weighted_coverage_pct'] for value in scenarios.values()]
+            sample_rates = [value['sample_coverage_pct'] for value in scenarios.values()]
+            worst = min(weighted_rates)
             station = station_buffer_preference(context, columns)
             return {'id': row_id, 'name': name, 'selected_ids': [candidate_ids[i] for i in columns],
                     'scenarios': scenarios, 'worst_weighted_coverage_pct': worst,
+                    'mean_weighted_coverage_pct': sum(weighted_rates) / len(weighted_rates),
+                    'worst_sample_coverage_pct': min(sample_rates),
+                    'mean_sample_coverage_pct': sum(sample_rates) / len(sample_rates),
                     'worst_conditions': [condition for condition, value in scenarios.items()
                                          if value['weighted_coverage_pct'] == worst],
                     **({'station_buffer_preference': station} if station else {})}
+
+        def describe(columns):
+            values = row(None, None, columns)
+            return {'selected_ids': values['selected_ids'],
+                    'eligible_outside_count': values.get('station_buffer_preference', {}).get('selected_eligible_count'),
+                    'objective_score': values['worst_weighted_coverage_pct'],
+                    **{key: values[key] for key in ('scenarios', 'worst_conditions', 'worst_weighted_coverage_pct',
+                                                    'mean_weighted_coverage_pct')}}
 
         index = {candidate_id: i for i, candidate_id in enumerate(candidate_ids)}
         rows = [row(row_id, name, tuple(index[candidate_id] for candidate_id in selected))
                 for row_id, name, selected in benchmarks]
         robust_row = row('robust', '강건 고정', best_columns)
         rows.append(robust_row)
+        ranked_coverage = 100 * search.pop('best_objective_value') / weight_total
+        recomputed_coverage = robust_row['worst_weighted_coverage_pct']
         station = robust_row.get('station_buffer_preference')
+        rank_fields = (('eligible_outside_count',) if eligible is not None else ()) + (
+            'worst_weighted_coverage_pct', 'candidate_id_tie_break')
         metadata = {
             **search, 'threshold_min': threshold,
             'total_sample_points': len(weights), 'demand_mode': context['demand_mode'],
@@ -291,6 +352,11 @@ class PlanningService:
             'formula': ('세 기후조건에서 모두 표본에 도달할 수 있는 역 500m 밖 거점 수를 먼저 최대화. 이후 ' + ROBUST_FORMULA
                         if station else ROBUST_FORMULA), 'conditions': list(NAMES),
             'tie_break': 'lexicographic_candidate_ids',
+            'selection_audit': {'metric': 'worst_weighted_coverage_pct', 'selected': ranked_coverage,
+                                'recomputed': recomputed_coverage,
+                                'matches': math.isclose(ranked_coverage, recomputed_coverage, rel_tol=1e-12, abs_tol=1e-12)},
+            'selection_evidence': self._site_swap_evidence(
+                best_columns, ordered_columns, score_batch, chunk_size, rank_fields, describe, search['verified']),
         }
         if benchmarks:
             metadata['gain_vs_normal_pp'] = (
@@ -322,7 +388,7 @@ class PlanningService:
         means = np.divide(sums, total_q, out=np.full(len(combinations), np.inf), where=total_q > 0)
         return scores, counts, means, comp
 
-    def _scenario_selection(self, context, matrix, threshold, hub_count):
+    def _scenario_selection(self, context, matrix, threshold, hub_count, *, with_evidence=False):
         eligible = set_station_buffer_reach(context, np.any(matrix <= threshold, axis=0), 'current_condition')
 
         def score_batch(batch):
@@ -334,14 +400,32 @@ class PlanningService:
             return base
 
         chunk_size = max(1, min(2048, 262_144 // (matrix.shape[0] * hub_count)))
-        return self._search_sets(tuple(range(matrix.shape[1])), hub_count, score_batch, chunk_size,
-                                 int(eligible is not None))
+        ordered_columns = tuple(range(matrix.shape[1]))
+        selected, search, mean = self._search_sets(ordered_columns, hub_count, score_batch, chunk_size,
+                                                   int(eligible is not None))
+        if with_evidence:
+            def describe(columns):
+                scores, counts, means, components = self._score_sets(context, matrix, threshold, np.asarray([columns]))
+                return {'selected_ids': [context['candidates'][i]['id'] for i in columns],
+                        'eligible_outside_count': int(eligible[list(columns)].sum()) if eligible is not None else None,
+                        'objective_score': 100 * float(scores[0]), 'covered_sample_points': int(counts[0]),
+                        'mean_covered_cost': _finite(means[0]),
+                        'component_scores': {key: 100 * float(values[0]) if key not in context['excluded_criteria'] else None
+                                             for key, values in components.items()},
+                        'weighted_contributions': {key: 100 * context['weights'][key] * float(values[0])
+                                                   for key, values in components.items()}}
+
+            rank_fields = (('eligible_outside_count',) if eligible is not None else ()) + (
+                'objective_score', 'covered_sample_points', 'mean_covered_cost', 'candidate_order_tie_break')
+            search['selection_evidence'] = self._site_swap_evidence(
+                selected, ordered_columns, score_batch, chunk_size, rank_fields, describe, search['verified'])
+        return selected, search, mean
 
     def optimize(self, gis, ai, payload):
         with self._lock:
             return self._optimize(gis, ai, payload)
 
-    def _optimize(self, gis, ai, payload):
+    def _optimize(self, gis, ai, payload, *, with_evidence=True):
         area = payload.get('area_id', 'dongjak')
         support = self.support(gis, area)
         strategy = payload.get('selection_strategy', 'scenario')
@@ -405,7 +489,8 @@ class PlanningService:
                                                   'tied_best_count', 'tied_best_checked_count')}
             mean_score = robust_mean
         else:
-            selected_columns, search, mean_value = self._scenario_selection(c, matrix, threshold, k)
+            selected_columns, search, mean_value = self._scenario_selection(
+                c, matrix, threshold, k, with_evidence=with_evidence)
             mean_score = 100 * mean_value
         chosen = np.asarray(selected_columns, dtype=int)
         chosen_ids = [candidates[j]['id'] for j in chosen]
@@ -482,6 +567,8 @@ class PlanningService:
         unit = 'min' if mode == 'time' else 'm'
         price_scope = {'county': '시군구', 'legal_dong': '법정동'}.get(c['price_weight_basis']['source_granularity'], '지역')
         validation = {**search, 'requested_algorithm': payload.get('algorithm', 'exact')}
+        validation.pop('best_objective_value', None)
+        selection_evidence = robust['selection_evidence'] if robust is not None else validation.pop('selection_evidence', None)
         assumptions = list(network['metadata'].get('assumptions', [])) + [
             '시설 접근시간은 표본 도로노드에서 시설 대표좌표의 최근접 보행노드까지 계산한다(스냅 200m 이내).',
             '시설 대표좌표와 스냅된 도로노드 사이의 접속시간은 포함하지 않으므로 실제 출입구까지의 도착시간이 아니다.',
@@ -515,6 +602,7 @@ class PlanningService:
             'demand_mode': c['demand_mode'], 'demand_weight_basis': c['demand_weight_basis'],
             **({'station_buffer_preference': station} if station else {}),
             'price_weight_basis': c['price_weight_basis'], 'validation': validation,
+            **({'selection_evidence': selection_evidence} if selection_evidence else {}),
             'history': [{'generation': 0, 'best': best_score, 'mean': mean_score}],
             **({'robust': robust} if robust is not None else {}),
             'travel_mode': mode, 'threshold_min': payload.get('threshold_min', 10),
@@ -556,7 +644,7 @@ class PlanningService:
     @staticmethod
     def _row(name, result, **extra):
         m = result['coverage_metrics']
-        search = {key: result['validation'][key] for key in ('algorithm', 'verified', 'combinations_total', 'combinations_checked')}
+        search = {key: result['validation'][key] for key in SEARCH_AUDIT_KEYS}
         return {'name': name, 'selected_ids': result['selected_ids'], 'objective_score': result['objective_score'],
                 'covered_sample_points': m['covered_sample_points'], 'total_sample_points': m['total_sample_points'],
                 'coverage_pct': m['sample_coverage_pct'], 'mean_covered_time_min': m.get('mean_covered_time_min'),
@@ -564,26 +652,84 @@ class PlanningService:
                 **({'station_buffer_preference': result['station_buffer_preference']}
                    if result.get('station_buffer_preference') else {}), **search, **extra}
 
-    def compare(self, gis, ai, payload):
+    def compare(self, gis, ai, payload, *, verification_only=False):
         with self._lock:
             base = {**payload, 'travel_mode': 'time', 'selection_strategy': 'scenario'}
-            scenarios = []
+            area = base.get('area_id', 'dongjak')
+            demand_options = {key: payload[key] for key in DEMAND_WEIGHT_OPTIONS if key in payload}
+            context = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard',
+                                           'weights': dict(demand=1, access_gap=0, slope=0, price=0, vehicle=0),
+                                           **demand_options,
+                                           'prefer_outside_station_500m': payload.get('prefer_outside_station_500m', False)})
+            candidate_ids = {candidate['id'] for candidate in context['candidates']}
+            hub_count = int(base.get('hub_count', 1))
+            threshold = float(base.get('threshold_min', 10))
+            reference = payload.get('reference_candidate_ids')
+            if reference is not None and (
+                    not isinstance(reference, (list, tuple)) or len(reference) != hub_count
+                    or any(not isinstance(site, str) or site not in candidate_ids for site in reference)
+                    or len(set(reference)) != hub_count):
+                raise ValueError('비교할 현재 선정지는 같은 영역의 중복 없는 후보 ID여야 하며 설정한 거점 수와 같아야 합니다.')
+            scenarios, scenario_evidence = [], {}
             for condition in NAMES:
                 result = self._optimize(gis, ai, {**base, 'condition': condition})
                 scenarios.append(self._row(NAMES[condition], result, condition=condition,
                                            settings=result['method']['settings']))
+                scenario_evidence[condition] = result['selection_evidence']
                 if condition == base.get('condition', 'normal'):
                     baseline = result
-            area = base.get('area_id', 'dongjak')
-            demand_options = {key: payload[key] for key in DEMAND_WEIGHT_OPTIONS if key in payload}
-            context = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard',
-                                           **demand_options,
-                                           'prefer_outside_station_500m': payload.get('prefer_outside_station_500m', False)})
             time_matrices = self._scenario_times(gis, base, self.support(gis, area), context['raw'])
-            benchmarks = [('normal_fixed', '평상시 선정 고정', scenarios[0]['selected_ids']),
-                          ('ice_fixed', '결빙 선정 고정', scenarios[2]['selected_ids'])]
-            fixed, _, _ = self._fixed_site_comparison(context, time_matrices, float(base.get('threshold_min', 10)),
-                                                       int(base.get('hub_count', 1)), benchmarks)
+            benchmarks = [(f"{scenario['condition']}_fixed", scenario['name'] + ' 선정 고정', scenario['selected_ids'])
+                          for scenario in scenarios]
+            if reference is not None:
+                benchmarks.append(('reference', '현재 선정 고정', reference))
+            fixed, _, _ = self._fixed_site_comparison(context, time_matrices, threshold, hub_count, benchmarks)
+            scenario_lookup = {scenario['condition']: scenario for scenario in scenarios}
+            row_lookup = {row['id']: row for row in fixed['rows']}
+            rows = []
+            reference_matching_row_id = None
+            for row_id in (*NAMES, 'robust'):
+                scenario = scenario_lookup.get(row_id)
+                measured = row_lookup[f'{row_id}_fixed' if scenario else row_id]
+                selection = scenario if scenario else fixed
+                if scenario:
+                    selected_count = scenario['covered_sample_points']
+                    recomputed_count = measured['scenarios'][row_id]['covered_sample_points']
+                    audit = {'metric': 'covered_sample_points', 'selected': selected_count,
+                             'recomputed': recomputed_count, 'matches': selected_count == recomputed_count}
+                else:
+                    audit = fixed['selection_audit']
+                row = {**measured, 'id': row_id,
+                       'selection_validation': {key: selection[key] for key in SEARCH_AUDIT_KEYS},
+                       'selection_audit': audit,
+                       'selection_evidence': scenario_evidence[row_id] if scenario else fixed['selection_evidence']}
+                if scenario and scenario.get('station_buffer_preference'):
+                    row['selection_station_buffer_preference'] = scenario['station_buffer_preference']
+                rows.append(row)
+                if reference is not None and set(reference) == set(row['selected_ids']) and reference_matching_row_id is None:
+                    reference_matching_row_id = row_id
+            reference_row_id = reference_matching_row_id
+            if reference is not None and reference_matching_row_id is None:
+                rows.append({**row_lookup['reference'], 'selection_validation': None})
+                reference_row_id = 'reference'
+            cross = {
+                'conditions': list(NAMES), 'threshold_min': threshold, 'unit': 'min',
+                'hub_count': hub_count, 'candidate_count': len(candidate_ids),
+                'total_sample_points': fixed['total_sample_points'], 'weight_total': fixed['weight_total'],
+                'demand_weight_basis': fixed['demand_weight_basis'],
+                'mobility': base.get('mobility', 'standard'), 'transit_mode': base.get('transit_mode', 'rail'),
+                'scenario_settings': {scenario['condition']: scenario['settings'] for scenario in scenarios},
+                'reference_row_id': reference_row_id, 'reference_matching_row_id': reference_matching_row_id,
+                'rows': rows,
+            }
+            fixed['rows'] = [row_lookup[key] for key in ('normal_fixed', 'ice_fixed', 'robust')]
+            # Preserve labels consumed by existing comparisons.
+            fixed['rows'][0]['name'] = '평상시 선정 고정'
+            fixed['rows'][1]['name'] = '결빙 선정 고정'
+            comparison = {'scenario_comparison': scenarios, 'cross_comparison': cross, 'fixed_site_comparison': fixed,
+                          'method': baseline['method'], 'conditions': payload}
+            if verification_only:
+                return {**comparison, 'assumptions': baseline['assumptions']}
             presets = [('현재 비중', payload.get('weights') or dict(demand=.4, access_gap=.3, slope=.2, price=.1, vehicle=0)),
                        ('수요 우선', dict(demand=.7, access_gap=.15, slope=.1, price=.05, vehicle=0)),
                        ('교통 공백 우선', dict(demand=.3, access_gap=.5, slope=.15, price=.05, vehicle=0)),
@@ -591,7 +737,7 @@ class PlanningService:
                        ('거점 가격 항목 제외', dict(demand=.4, access_gap=.3, slope=.2, price=0, vehicle=0))]
             sensitivity = []
             for name, weights in presets:
-                result = self._optimize(gis, ai, {**base, 'weights': weights})
+                result = self._optimize(gis, ai, {**base, 'weights': weights}, with_evidence=False)
                 sensitivity.append(self._row(name, result, weights=result['effective_weights'],
                     changed_hubs=len(set(baseline['selected_ids']) - set(result['selected_ids']))))
             legacy_name = f'기존 거리 {payload.get("radius_m", 500):g}m · 역 면적공백'
@@ -607,13 +753,11 @@ class PlanningService:
                               'mean_covered_time_min': None, 'unreachable_sample_points': None,
                               'algorithm': None, 'verified': False, 'combinations_total': fixed['combinations_total'],
                               'combinations_checked': 0}
-            matched_distance = self._optimize(gis, ai, {**base, 'travel_mode': 'distance'})
+            matched_distance = self._optimize(gis, ai, {**base, 'travel_mode': 'distance'}, with_evidence=False)
             distance_comparison = [legacy_row,
                                    self._row(f'현재 조건 거리 {payload.get("radius_m", 500):g}m', matched_distance),
                                    self._row(f'현재 조건 경사 보정 {payload.get("threshold_min", 10):g}분', baseline)]
-            return {'scenario_comparison': scenarios, 'sensitivity': sensitivity, 'distance_comparison': distance_comparison,
-                    'fixed_site_comparison': fixed,
-                    'method': baseline['method'], 'conditions': payload,
+            return {**comparison, 'sensitivity': sensitivity, 'distance_comparison': distance_comparison,
                     'assumptions': baseline['assumptions'] + ['거리 기준과 시간 기준은 서로 다른 임계조건의 비교이며 정확도 향상률이 아니다.',
                         '기존 거리 행은 종전 역 500m 면적공백 기준이다. 현재 조건 두 행은 교통공백·비중을 고정해 비교한다.',
                         '비중이 다른 행의 자체 점수를 개선효과로 비교하지 않으며 선정 위치와 동일 표본의 도달수를 비교한다.']}

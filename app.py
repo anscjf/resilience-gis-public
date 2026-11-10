@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.8.0",
+    version="3.9.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -156,6 +156,10 @@ class OptimizeRequest(BaseModel):
         if self.selection_strategy == 'robust':
             self.travel_mode = 'time'
         return self
+
+
+class VerificationRequest(OptimizeRequest):
+    reference_candidate_ids: list[str] | None = Field(None, max_length=10)
 
 
 class AreaLoadRequest(BaseModel):
@@ -285,9 +289,18 @@ def support_layers(area_id: str):
 
 @app.post('/api/planning/compare')
 def compare_planning(request: OptimizeRequest):
+    return _planning_comparison(request)
+
+
+@app.post('/api/planning/verify')
+def verify_planning(request: VerificationRequest):
+    return _planning_comparison(request, verification_only=True)
+
+
+def _planning_comparison(request: OptimizeRequest, *, verification_only=False):
     try:
         gis, ai = areas().engines(request.area_id)
-        return clean_json(planning().compare(gis, ai, request.model_dump()))
+        return clean_json(planning().compare(gis, ai, request.model_dump(), verification_only=verification_only))
     except (KeyError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     except HTTPException:

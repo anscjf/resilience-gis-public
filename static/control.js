@@ -622,6 +622,81 @@ async function compareConditions(tab='comparison'){
  }
 }
 
+function verificationKey(payload){
+ const {condition,selection_strategy,travel_mode,reference_candidate_ids,...settings}=payload;
+ return JSON.stringify({...settings,reference_candidate_ids:reference_candidate_ids.slice().sort()});
+}
+
+function verificationPayload(){
+ if(!S.resultRequest||!S.selected.length)return null;
+ return {...S.resultRequest,reference_candidate_ids:S.selected.slice()};
+}
+
+function currentVerification(){
+ const payload=verificationPayload();
+ return payload&&S.verification?.key===verificationKey(payload)?S.verification:null;
+}
+
+function renderEvidence(){
+ const panel=$('evidence-wrap');
+ if(panel.hidden||$('result-panel').hidden)return;
+ const verification=currentVerification();
+ window.SiteEvidence?.render(panel,{
+  map:S.map,result:S.result,request:S.resultRequest,candidates:S.candidates,
+  comparison:verification?.result,comparisonStale:S.pendingDirty,resultStale:S.pendingDirty,
+  verificationError:S.verificationError,busy:S.busy,canCompare:!!S.result&&!S.pendingDirty,address:candidateAddress,
+  focus:id=>focusCandidate(id,true),compare:()=>verifyConditions(),openReport:openAnalysisReport,
+ });
+}
+
+async function verifyConditions({showPanel=true}={}){
+ if(S.busy||S.pendingDirty)return null;
+ const cached=currentVerification();
+ if(cached)return cached;
+ const payload=verificationPayload();
+ if(!payload)return null;
+ S.verificationError='';
+ const {epoch,signal}=beginRequest('verify');
+ if(showPanel)showResults(true,'evidence');
+ try{
+  const result=await post('/api/planning/verify',payload,signal);
+  if(epoch===S.epoch){
+   S.verification={key:verificationKey(payload),result,payload,collection:clone(S.resultCollection)};
+   return S.verification;
+  }
+ }catch(error){
+  if(error.name!=='AbortError'&&epoch===S.epoch)S.verificationError=error.message;
+ }finally{
+  endBusy(epoch);
+ }
+ return null;
+}
+
+function openAnalysisReport(){
+ if(!S.result||S.pendingDirty||S.busy){message('현재 조건으로 분석을 실행하세요.');return;}
+ if(!window.AnalysisReport){message('PDF 미리보기를 준비 중입니다.');return;}
+ const preview=window.open('','_blank');
+ if(!preview){message('PDF 미리보기 창을 열 수 없습니다.');return;}
+ preview.opener=null;
+ preview.document.title='분석 보고서 준비';
+ preview.document.body.style.cssText='font:16px/1.6 "Malgun Gothic",sans-serif;padding:32px;color:#244b68';
+ preview.document.body.textContent='세 기후조건을 교차확인하고 보고서를 준비하고 있습니다.';
+ const payload={
+  title:'거점 입지 분석',areaName:S.dataName,areaId:S.areaId,settings:S.resultRequest,result:S.result,
+  candidates:S.candidates,collection:S.resultCollection,availability:S.availability,
+  sources:S.data.sources,supportMetadata:S.support?.metadata,mapCondition:S.resultRequest.condition,
+  mapScope:S.analysisMode?S.mapScope:null,
+ };
+ const mapSnapshot=mapSVG();
+ const snapshot=S.result;
+ void verifyConditions({showPanel:false}).then(verification=>{
+  if(preview.closed)return;
+  return window.AnalysisReport.open({...payload,mapSvg:mapSnapshot,comparison:verification?.result,
+   comparisonSettings:verification?.payload,comparisonCollection:verification?.collection,
+   verificationError:S.result===snapshot?S.verificationError:null},preview);
+ }).catch(error=>{if(!preview.closed)preview.document.body.textContent='보고서를 준비할 수 없습니다. '+error.message;});
+}
+
 function openComparison(tab){
  let payload;try{payload=optimizePayload();}catch(error){message(error.message);return;}
  if(tab==='fixed'&&S.comparisonRequest)payload={...payload,condition:S.comparisonRequest.condition};
@@ -973,8 +1048,10 @@ function refreshState(){
  $('report-case').disabled=S.busy;
  updateSearchLabel();
  ['open-comparison','open-fixed'].forEach(id=>{$(id).disabled=S.busy||!S.data||S.collectionDirty;});
+ $('open-evidence').disabled=!S.result;
  renderMapScenarios();
  $('analyze-button').disabled=S.busy||!S.center;$('analyze-button').textContent='분석 실행';$('export-save').disabled=!S.result;$('focus-selection').disabled=!S.selected.length;$('fit-analysis').disabled=!S.data;$('compare-button').disabled=S.busy||!S.data||S.collectionDirty;$('compare-button').textContent=S.busy&&S.busyKind==='compare'?'비교 중':'조건 비교';renderComparison();
+ renderEvidence();
 }
 function setPickMode(on){S.pickMode=!!on;$('pick-center').setAttribute('aria-pressed',String(S.pickMode));document.body.classList.toggle('pick-mode',S.pickMode);S.map.getContainer().style.cursor=S.pickMode?'crosshair':'';}
 function setPanel(panel){document.querySelectorAll('[data-panel]').forEach(b=>{const active=b.dataset.panel===panel;b.classList.toggle('active',active);b.setAttribute('aria-selected',String(active));});$('analysis-controls').hidden=panel!=='analysis';$('layer-controls').hidden=panel!=='layers';}
@@ -983,13 +1060,17 @@ function setResultTab(tab){
   const active=button.dataset.resultTab===tab;
   button.classList.toggle('active',active);button.setAttribute('aria-selected',String(active));
  });
- const panels={candidates:'candidate-table-wrap',data:'availability-table-wrap',comparison:'comparison-wrap',fixed:'fixed-comparison-wrap'};
+ const panels={candidates:'candidate-table-wrap',data:'availability-table-wrap',evidence:'evidence-wrap',comparison:'comparison-wrap',fixed:'fixed-comparison-wrap'};
  for(const [name,id] of Object.entries(panels))$(id).hidden=tab!==name;
  $('candidate-search').hidden=tab!=='candidates';
  $('fit-results').hidden=tab!=='candidates';
+ $('compare-button').hidden=tab==='evidence';
+ $('open-evidence').classList.toggle('active',tab==='evidence'&&!$('result-panel').hidden);
  $('data-button').classList.toggle('active',tab==='data'&&!$('result-panel').hidden);
  $('open-comparison').classList.toggle('active',tab==='comparison'&&!$('result-panel').hidden);
  $('open-fixed').classList.toggle('active',tab==='fixed'&&!$('result-panel').hidden);
+ if(tab==='evidence')renderEvidence();
+ else window.SiteEvidence?.clearPreview();
 }
 function fitAnalysis(){
  const bounds=analysisBounds();
@@ -1047,7 +1128,7 @@ function loadOverview(){
  })();
 }
 function resizeMap(fit=false){requestAnimationFrame(()=>{S.map.invalidateSize({animate:false,pan:false});if(fit&&S.data)fitAnalysis();});}
-function showResults(on,tab=null){$('result-panel').hidden=!on;document.body.classList.toggle('table-open',on);$('results-button').classList.toggle('active',on);$('results-button').setAttribute('aria-expanded',String(on));if(tab)setResultTab(tab);else $('data-button').classList.toggle('active',on&&!$('availability-table-wrap').hidden);resizeMap(true);}
+function showResults(on,tab=null){$('result-panel').hidden=!on;document.body.classList.toggle('table-open',on);$('results-button').classList.toggle('active',on);$('results-button').setAttribute('aria-expanded',String(on));if(tab)setResultTab(tab);else $('data-button').classList.toggle('active',on&&!$('availability-table-wrap').hidden);if(!on){$('open-evidence').classList.remove('active');window.SiteEvidence?.clearPreview();}resizeMap(true);}
 function updateViewButtons(){document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===(S.analysisMode?'analysis':'basemap')));}
 function setViewMode(mode,fit=false){
  const previous=S.analysisMode?'analysis':'basemap';
@@ -1085,6 +1166,7 @@ function init(){
  ['selection-strategy','travel-mode','threshold-min','condition','mobility','heat-speed-factor','ice-restriction','ice-slope-threshold','wheelchair-max-slope','transit-mode'].forEach(id=>{const change=()=>{updateClimateControls(id);refreshState();};on(id,'input',change);on(id,'change',change);});
  on('compare-button','click',()=>compareConditions($('fixed-comparison-wrap').hidden?'comparison':'fixed'));
  on('open-comparison','click',()=>openComparison('comparison'));
+ on('open-evidence','click',()=>showResults(true,'evidence'));
  on('open-fixed','click',openFixedAnalysis);
  on('report-case','click',loadReportCase);
  on('fixed-comparison-tables','click',event=>{if(event.target.closest('#fixed-comparison-csv'))saveFixedComparison();});
@@ -1115,7 +1197,8 @@ function endBusy(epoch){if(epoch!==S.epoch)return;S.busy=false;clearInterval(S.c
 function beginRequest(kind='analysis'){const epoch=++S.epoch;S.controller?.abort();S.controller=new AbortController();startBusy(kind);return {epoch,signal:S.controller.signal};}
 function adoptData(loaded,target,{cached=false}={}){
  S.overviewController?.abort();
- Object.assign(S,{overview:null,overviewLoading:false,overviewRequest:null,overviewUnavailable:false,mapScope:'district'});
+ Object.assign(S,{overview:null,overviewLoading:false,overviewRequest:null,overviewUnavailable:false,mapScope:'district',verification:null,verificationError:''});
+ window.SiteEvidence?.clearPreview();
  const data=loaded.bootstrap||loaded.data?.bootstrap||loaded.data||loaded;S.areaId=loaded.area_id||data.area_id;S.data=data;S.cache=cached;S.dataName=data.area_name||data.region_name||target?.region_name||loaded.region?.name||S.areaId;S.collectionRequest=clone({...target,area_id:S.areaId});S.availability=normalizeAvailability(loaded.availability||data.availability||{},data);S.candidates=(data.candidates||data.hubs||[]).map(c=>({...c}));S.result=null;S.resultRequest=null;S.resultCollection=null;S.selected=[];S.focus=null;S.criterionAvailability={};S.support=null;S.supportStatus='idle';S.comparison=null;S.comparisonRequest=null;S.comparisonCollection=null;S.initialView=false;S.viewLayers={};S.map.closePopup();configureHubCount();
  $('area-label').textContent=S.areaId==='dongjak'?'동작구':S.dataName;$('region-extent').textContent=S.areaId==='dongjak'&&target.radius_m===null?'동작구 경계':'반경 '+fmt(target.radius_m)+' m';CRITERIA.forEach(k=>$('effective-'+k).textContent='—');drawData();configureCriteria();renderAvailability();renderCandidates();renderComparison();void loadSupport(S.areaId,S.epoch,S.controller?.signal);
 }
@@ -1173,6 +1256,7 @@ async function optimizeArea(epoch,signal,conditions=captureConditions()){
 async function pngFile(svg,name){const blob=new Blob([svg],{type:'image/svg+xml;charset=utf-8'}),url=URL.createObjectURL(blob);try{const image=new Image();await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(new Error('PNG 변환 오류'));image.src=url;});const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const context=canvas.getContext('2d');context.fillStyle='white';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(image,0,0);const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));if(!png)throw new Error('PNG 변환 오류');download(png,'image/png',name+'.png');}finally{URL.revokeObjectURL(url);}}
 async function exportFile(type){
  if(!S.data||!S.result){message('분석 결과 없음');return;}const name=(S.areaId==='dongjak'?'동작구':S.dataName||'GIS').replace(/[\\/:*?"<>|]/g,'_').slice(0,60);
+ if(type==='pdf'){openAnalysisReport();return;}
  const data=S.data;
  if(['svg','png'].includes(type)&&S.analysisMode&&S.mapScope==='district'&&S.overviewLoading)await S.overviewRequest;
  if(S.data!==data||!S.result)return;

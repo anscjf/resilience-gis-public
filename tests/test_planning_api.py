@@ -94,6 +94,18 @@ class PlanningAPIContractTests(unittest.TestCase):
         self.assertAlmostEqual(ice['worst_weighted_coverage_pct'], 33.66, places=2)
         self.assertAlmostEqual(robust['worst_weighted_coverage_pct'], 35.597956, places=6)
         self.assertAlmostEqual(fixed['gain_vs_normal_pp'], 5.994971, places=6)
+        cross = result['cross_comparison']
+        self.assertEqual(cross['conditions'], ['normal', 'heat', 'ice'])
+        self.assertEqual([row['id'] for row in cross['rows']], ['normal', 'heat', 'ice', 'robust'])
+        for row in cross['rows']:
+            self.assertTrue(row['selection_audit']['matches'])
+            self.assertTrue(row['selection_validation']['verified'])
+            self.assertEqual(row['selection_validation']['combinations_checked'], 3276)
+            self.assertEqual(row['selection_evidence']['swaps_checked'], 3 * (28 - 3))
+            values = [value['weighted_coverage_pct'] for value in row['scenarios'].values()]
+            self.assertAlmostEqual(row['mean_weighted_coverage_pct'], sum(values) / 3)
+            self.assertAlmostEqual(row['worst_weighted_coverage_pct'], min(values))
+        self.assertEqual(cross['rows'][1]['scenarios']['heat']['covered_sample_points'], 9)
 
     def test_robust_selection_stays_fixed_and_paths_follow_display_condition(self):
         for condition, count in (('normal', 10), ('heat', 8), ('ice', 7)):
@@ -250,6 +262,11 @@ class RobustSearchTests(unittest.TestCase):
         self.assertEqual(fixed['demand_mode'], 'unweighted_fallback')
         self.assertEqual(fixed['rows'][0]['worst_conditions'], ['normal', 'heat', 'ice'])
         self.assertEqual(fixed['rows'][0]['worst_weighted_coverage_pct'], 100)
+        evidence = fixed['selection_evidence']
+        self.assertEqual(evidence['rival']['selected_ids'], ['hub_00', 'hub_02'])
+        self.assertEqual(evidence['decision'], 'candidate_id_tie_break')
+        self.assertTrue(evidence['selected_preferred'])
+        self.assertEqual(evidence['swaps_checked'], 2 * (75 - 2))
 
     def test_tiny_objective_difference_is_not_rounded_into_tie(self):
         context = self.context(['a', 'b'], [1., 1.000000001])
@@ -257,6 +274,8 @@ class RobustSearchTests(unittest.TestCase):
         fixed, _, _ = PlanningService()._fixed_site_comparison(context, times, 10, 1)
         self.assertEqual(fixed['rows'][0]['selected_ids'], ['b'])
         self.assertEqual(fixed['tied_best_count'], 1)
+        self.assertEqual(fixed['selection_evidence']['decision'], 'worst_weighted_coverage_pct')
+        self.assertTrue(fixed['selection_audit']['matches'])
 
 
 if __name__ == '__main__':
