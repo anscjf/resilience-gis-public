@@ -11,8 +11,13 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libexpat1 \
+    && rm -rf /var/lib/apt/lists/*
+
 COPY requirements.txt ./
-RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt
+RUN python -m pip install --no-cache-dir --only-binary=:all: -r requirements.txt \
+    && python -c 'import rasterio'
 
 RUN groupadd --gid 1000 gis \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin gis
