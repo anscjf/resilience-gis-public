@@ -283,13 +283,13 @@
   function paint() {
     if (!root || !context) return;
     const {result, request} = context;
-    const nav = [['selection', '선정 근거'], ['cross', '기후 교차검증'], ['outage', '운영 중단']].map(([key, label]) =>
+    const nav = [['selection', '선정 근거'], ['cross', '기후 교차검증'], ['outage', '운영 중단'], ['expansion', '한 곳 추가']].map(([key, label]) =>
       `<button type="button" data-evidence-view="${key}" aria-pressed="${view === key}">${label}</button>`).join('');
     const report = context.openReport && result
       ? `<button type="button" class="evidence-action" data-evidence-report${context.busy || context.resultStale ? ' disabled' : ''}>PDF 보고서</button>`
       : '';
     const main = !result ? '<p class="evidence-empty">분석을 실행하면 선정 근거를 볼 수 있습니다.</p>'
-      : view === 'cross' ? crossMarkup() : view === 'outage' ? outageMarkup()
+      : view === 'cross' ? crossMarkup() : view === 'outage' ? outageMarkup() : view === 'expansion' ? expansionMarkup()
         : resultStats(result, request || {}) + '<div class="evidence-detail-grid">' + sitesMarkup(result) + scoreMarkup(result) + '</div>';
     const runId=result?.analysis_snapshot?.run_id;
     const record=runId?`<div class="evidence-record" title="${escape(runId)}">재현 ID <code>${escape(runId.slice(0,16))}</code></div>`:'';
@@ -314,7 +314,7 @@
     }
     const climates=audit.conditions;
     const header=climates.map(key=>`<th scope="col">${escape(conditions[key])}</th>`).join('');
-    const portfolios=audit.portfolios.map(portfolio=>{
+    const portfolios=audit.portfolios.map((portfolio,index)=>{
       const label=portfolio.roles.map(role=>role==='robust'?'연중 강건안':'현재 선정안').join(' · ');
       const worst=portfolio.worst_event;
       const summary=worst?`${conditions[worst.condition]}에 ${siteNumber(worst.candidate_id)}번 중단 · 최저 ${units(worst.retained_weighted_coverage_pct,'%',2)}`:'—';
@@ -326,7 +326,8 @@
           const lowest=worst?.condition===key&&worst?.candidate_id===id;
           const counts=format(event.baseline_covered_sample_points)+' → '+format(event.retained_covered_sample_points)+'곳';
           const change='가중 도달률 '+units(event.retained_weighted_coverage_pct,'%',1)+' · −'+units(event.weighted_coverage_loss_pp,'%p',1);
-          return `<td${lowest?' class="evidence-outage-low"':''}><strong>${escape(counts)}</strong><small>${escape(change)}</small></td>`;
+          const text=conditions[key]+' '+siteNumber(id)+'번 중단으로 도달을 잃는 표본 지도';
+          return `<td${lowest?' class="evidence-outage-low"':''}>${coverageCell('outage:'+index+':'+id+':'+key,text,counts,change)}</td>`;
         }).join('');
         return `<tr><th scope="row">${escape(siteNumber(id))}번</th>${cells}</tr>`;
       }).join('');
@@ -336,7 +337,75 @@
     return `<p class="evidence-outage-caption">${escape(units(audit.threshold_min,'분'))} 보행 기준 · 출발 표본 ${escape(units(audit.total_sample_points,'곳'))} · 중단 전 → 중단 후 도달 표본</p>${portfolios}`;
   }
 
+  function coverageCell(key,label,counts,change){
+    const active=window.CoveragePreview?.isActive(key)===true;
+    return `<button class="evidence-coverage-cell" type="button" data-evidence-coverage="${escape(key)}"
+      aria-label="${escape(label)}" aria-pressed="${active}"><strong>${escape(counts)}</strong><small>${escape(change)}</small></button>`;
+  }
+
+  function expansionMarkup(){
+    const expansion=!context.comparisonStale&&context.comparison?.cross_comparison?.expansion;
+    if(!expansion?.portfolios?.length){
+      const action=`<button type="button" class="evidence-action" data-evidence-verify${context.busy||!context.canCompare?' disabled':''}>${context.busy?'계산 중':'추가 후보 비교'}</button>`;
+      return `<div class="evidence-cross-state"><p>${escape(context.verificationError||'기존 거점을 유지하고 남은 후보를 한 곳씩 추가해 비교합니다.')}</p>${action}</div>`;
+    }
+    const keys=expansion.conditions;
+    const header=keys.map(key=>`<th scope="col">${escape(conditions[key])}</th>`).join('');
+    const portfolios=expansion.portfolios.map((portfolio,index)=>{
+      const label=portfolio.roles.map(role=>role==='robust'?'연중 강건안':'현재 선정안').join(' · ');
+      const title=`<div class="evidence-outage-head"><h4>${escape(label)}</h4><p>후보 ${escape(units(portfolio.candidates_examined,'곳'))} 비교</p></div>`;
+      if(portfolio.status!=='ready'){
+        const text=portfolio.status==='hub_limit_reached'?'선정 가능한 거점 수의 상한에 도달했습니다.':'추가로 검토할 후보가 없습니다.';
+        return `<section class="evidence-outage">${title}<p class="evidence-empty">${escape(text)}</p></section>`;
+      }
+      const rows=portfolio.alternatives.map(alternative=>{
+        const id=alternative.added_candidate_id;
+        const cells=keys.map(key=>{
+          const event=alternative.scenarios[key];
+          if(!event)return '<td>—</td>';
+          const counts=format(event.baseline_covered_sample_points)+' → '+format(event.covered_sample_points)+'곳';
+          const change='가중 도달률 '+units(event.weighted_coverage_pct,'%',1)+' · '+sign(event.weighted_coverage_gain_pp,'%p',1);
+          const text=conditions[key]+' '+siteNumber(id)+'번 추가로 새로 도달하는 표본 지도';
+          return `<td>${coverageCell('expansion:'+index+':'+id+':'+key,text,counts,change)}</td>`;
+        }).join('');
+        const station=alternative.added_candidate_outside_eligible?' · 역 500m 밖 우선':'';
+        return `<tr${alternative.rank===1?' class="evidence-expansion-best"':''}><th scope="row">${escape(siteNumber(id))}번
+          <small>${escape(alternative.rank+'순위'+station)}</small></th>${cells}
+          <td><strong>${escape(units(alternative.worst_weighted_coverage_pct,'%',2))}</strong><small>${escape(sign(alternative.worst_weighted_coverage_gain_pp,'%p',2))}</small></td></tr>`;
+      }).join('');
+      return `<section class="evidence-outage">${title}<div class="evidence-matrix-scroll">
+        <table class="evidence-matrix evidence-expansion-matrix"><thead><tr><th scope="col">추가 거점</th>${header}
+          <th scope="col">최저 가중 도달률</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+    }).join('');
+    const summary=units(expansion.threshold_min,'분')+' 보행 기준 · 기존 거점 고정 · '+(expansion.prefer_outside_station_500m?'역 500m 밖 우선 후 최저 가중 도달률':'최저 가중 도달률 순');
+    return `<p class="evidence-outage-caption">${escape(summary)}</p>${portfolios}`;
+  }
+
+  function previewCoverage(key){
+    if(!window.CoveragePreview||context.comparisonStale)return;
+    const [kind,index,id,condition]=key.split(':');
+    const portfolio=context.comparison?.cross_comparison?.[kind]?.portfolios?.[Number(index)];
+    if(!portfolio)return;
+    const event=kind==='outage'
+      ?portfolio.events.find(item=>item.candidate_id===id&&item.condition===condition)
+      :portfolio.alternatives.find(item=>item.added_candidate_id===id)?.scenarios?.[condition];
+    if(!event)return;
+    const loss=kind==='outage';
+    if(!window.CoveragePreview.isActive(key))clearPreview(false);
+    window.CoveragePreview.toggle({
+      map:context.map,key,kind,label:conditions[condition]+' · '+siteNumber(id)+'번 '+(loss?'중단':'추가'),
+      origins:context.result?.analysis_layers?.origins||context.result?.coverage,
+      originIds:(loss?event.lost_origin_ids:event.newly_covered_origin_ids)??null,
+      expectedOriginCount:loss?event.lost_sample_points:event.newly_covered_sample_points,
+      candidates:context.candidates,siteIds:[id],currentSiteIds:selectedIds(),fit:true,
+      onChange:()=>paint(),
+      returnFocus:()=>[...root.querySelectorAll('[data-evidence-coverage]')].find(button=>button.dataset.evidenceCoverage===key)?.focus(),
+    });
+    paint();
+  }
+
   function clearPreview(repaint = true) {
+    window.CoveragePreview?.clear();
     preview = null;
     previewLayer?.remove();
     previewLayer = null;
@@ -405,13 +474,15 @@
   function onClick(event) {
     const button = event.target.closest('button');
     if (!button || button.disabled || !context) return;
-    const {evidenceView, evidenceFocus, evidencePreview} = button.dataset;
+    const {evidenceView, evidenceFocus, evidencePreview, evidenceCoverage} = button.dataset;
     if (evidenceView) {
       if (view !== evidenceView) clearPreview(false);
       view = evidenceView;
       paint();
     } else if (evidenceFocus) {
       context.focus?.(evidenceFocus);
+    } else if (evidenceCoverage) {
+      previewCoverage(evidenceCoverage);
     } else if (evidencePreview === 'alternative') {
       previewSites(evidencePreview, alternativeEvidence(context.result)?.ids, '교체 대안');
     } else if (evidencePreview?.startsWith('cross-')) {
@@ -427,6 +498,7 @@
   function render(mount, state) {
     if (!mount) return;
     if (context?.result !== state.result || context?.map !== state.map
+        || (state.comparisonStale||context?.comparison!==state.comparison)&&window.CoveragePreview?.isActive()
         || (preview?.key.startsWith('cross-') && (state.comparisonStale || context?.comparison !== state.comparison))) {
       clearPreview(false);
     }

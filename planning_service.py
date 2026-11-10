@@ -29,7 +29,8 @@ KEYS = ('demand', 'access_gap', 'slope', 'price', 'vehicle')
 NAMES = {'normal': '평상시', 'heat': '폭염 속도 조건', 'ice': '결빙 경로 조건'}
 SEARCH_AUDIT_KEYS = ('algorithm', 'verified', 'combinations_total', 'combinations_checked')
 ROBUST_FORMULA = '동일 거점 조합의 세 기후조건별 가중 표본 도달률 중 최솟값을 최대화'
-MAX_OUTAGE_ORIGIN_IDS = 64
+MAX_AUDIT_ORIGIN_IDS = 64
+MAX_EXPANSION_ALTERNATIVES = 3
 
 
 def _features(value):
@@ -265,8 +266,7 @@ class PlanningService:
         return covered
 
     @staticmethod
-    def _outage_audit(context, time_matrices, threshold, rows, reference_row_id):
-        """Evaluate the original sets after one hub closes, with all other inputs fixed."""
+    def _comparison_portfolios(rows, reference_row_id):
         cross_rows = {row['id']: row for row in rows}
         portfolios = {}
         for role, row_id in (('current', reference_row_id), ('robust', 'robust')):
@@ -277,12 +277,17 @@ class PlanningService:
                 'row_id': row_id, 'roles': [], 'selected_ids': selected_ids,
             })
             portfolio['roles'].append(role)
+        return list(portfolios.values())
 
+    @classmethod
+    def _outage_audit(cls, context, time_matrices, threshold, rows, reference_row_id):
+        """Evaluate the original sets after one hub closes, with all other inputs fixed."""
+        portfolios = cls._comparison_portfolios(rows, reference_row_id)
         weights = context['demand_weights']
         weight_total = float(weights.sum())
         origin_ids = [str(demand['id']) for demand in context['demands']]
         candidate_index = {candidate['id']: i for i, candidate in enumerate(context['candidates'])}
-        for portfolio in portfolios.values():
+        for portfolio in portfolios:
             selected_ids = portfolio['selected_ids']
             columns = [candidate_index[site] for site in selected_ids]
             events = []
@@ -306,7 +311,7 @@ class PlanningService:
                         'retained_weighted_coverage_pct': retained_pct,
                         'weighted_coverage_loss_pp': 100 * float((weights * lost).sum()) / weight_total,
                         'lost_origin_ids': ([origin_ids[i] for i in lost_indices]
-                                            if len(lost_indices) <= MAX_OUTAGE_ORIGIN_IDS else None),
+                                            if len(lost_indices) <= MAX_AUDIT_ORIGIN_IDS else None),
                     })
             portfolio['events'] = events
             portfolio['worst_event'] = min(events, key=lambda event: (
@@ -318,7 +323,78 @@ class PlanningService:
         return {
             'model': 'single_selected_hub_unavailable', 'conditions': list(NAMES), 'threshold_min': threshold,
             'total_sample_points': len(origin_ids), 'total_sample_weight': weight_total,
-            'portfolios': list(portfolios.values()),
+            'portfolios': portfolios,
+        }
+
+    def _expansion_audit(self, context, time_matrices, threshold, rows, reference_row_id):
+        """Rank every feasible one-site addition with the original sites held fixed."""
+        portfolios = self._comparison_portfolios(rows, reference_row_id)
+        cross_rows = {row['id']: row for row in rows}
+        candidates = context['candidates']
+        candidate_index = {candidate['id']: i for i, candidate in enumerate(candidates)}
+        origin_ids = [str(demand['id']) for demand in context['demands']]
+        weights = context['demand_weights']
+        weight_total = float(weights.sum())
+        reach = {condition: time_matrices[condition].T <= threshold for condition in NAMES}
+        eligible = context.get('station_buffer_eligible')
+
+        for portfolio in portfolios:
+            existing = [candidate_index[site] for site in portfolio['selected_ids']]
+            remaining = [i for i in range(len(candidates)) if i not in existing]
+            current = cross_rows[portfolio['row_id']]
+            baseline = {key: current[key] for key in ('scenarios', 'worst_weighted_coverage_pct', 'worst_conditions')}
+            portfolio.update(baseline=baseline, alternatives=[], candidates_examined=0)
+            if len(existing) >= MAX_HUB_COUNT:
+                portfolio['status'] = 'hub_limit_reached'
+                continue
+            if not remaining:
+                portfolio['status'] = 'no_remaining_candidates'
+                continue
+
+            new_reach, coverage = {}, {}
+            for condition, mask in reach.items():
+                covered = mask[existing].any(axis=0)
+                new_reach[condition] = mask[remaining] & ~covered
+                coverage[condition] = 100 * ((mask[remaining] | covered) * weights).sum(axis=1) / weight_total
+            worst = np.minimum.reduce(list(coverage.values()))
+            ordered = sorted(range(len(remaining)), key=lambda i: (
+                -int(eligible[remaining[i]]) if eligible is not None else 0,
+                -worst[i], str(candidates[remaining[i]]['id'])))
+            portfolio.update(status='ready', candidates_examined=len(remaining))
+
+            for rank, i in enumerate(ordered[:MAX_EXPANSION_ALTERNATIVES], 1):
+                candidate = candidates[remaining[i]]
+                scenarios = {}
+                for condition in NAMES:
+                    base = baseline['scenarios'][condition]
+                    new_indices = np.flatnonzero(new_reach[condition][i])
+                    coverage_pct = float(coverage[condition][i])
+                    scenarios[condition] = {
+                        'baseline_covered_sample_points': base['covered_sample_points'],
+                        'covered_sample_points': base['covered_sample_points'] + len(new_indices),
+                        'newly_covered_sample_points': len(new_indices),
+                        'baseline_weighted_coverage_pct': base['weighted_coverage_pct'],
+                        'weighted_coverage_pct': coverage_pct,
+                        'weighted_coverage_gain_pp': coverage_pct - base['weighted_coverage_pct'],
+                        'newly_covered_origin_ids': ([origin_ids[j] for j in new_indices]
+                                                    if len(new_indices) <= MAX_AUDIT_ORIGIN_IDS else None),
+                    }
+                worst_pct = float(worst[i])
+                portfolio['alternatives'].append({
+                    'rank': rank, 'added_candidate_id': candidate['id'],
+                    'selected_ids': [*portfolio['selected_ids'], candidate['id']],
+                    'added_candidate_station_status': candidate.get('station_buffer_500m', {}).get('status'),
+                    'added_candidate_outside_eligible': bool(eligible[remaining[i]]) if eligible is not None else None,
+                    'worst_weighted_coverage_pct': worst_pct,
+                    'worst_weighted_coverage_gain_pp': worst_pct - baseline['worst_weighted_coverage_pct'],
+                    'worst_conditions': [condition for condition in NAMES if coverage[condition][i] == worst_pct],
+                    'scenarios': scenarios,
+                })
+        return {
+            'model': 'add_one_site_keep_existing', 'conditions': list(NAMES), 'threshold_min': threshold,
+            'total_sample_points': len(origin_ids), 'total_sample_weight': weight_total,
+            'max_hub_count': MAX_HUB_COUNT, 'prefer_outside_station_500m': eligible is not None,
+            'portfolios': portfolios,
         }
 
     def _fixed_site_comparison(self, context, time_matrices, threshold, hub_count, benchmarks=()):
@@ -780,6 +856,7 @@ class PlanningService:
                 'reference_row_id': reference_row_id, 'reference_matching_row_id': reference_matching_row_id,
                 'rows': rows,
                 'outage': self._outage_audit(context, time_matrices, threshold, rows, reference_row_id),
+                'expansion': self._expansion_audit(context, time_matrices, threshold, rows, reference_row_id),
             }
             fixed['rows'] = [row_lookup[key] for key in ('normal_fixed', 'ice_fixed', 'robust')]
             # Preserve labels consumed by existing comparisons.

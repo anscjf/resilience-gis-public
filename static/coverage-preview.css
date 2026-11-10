@@ -1,0 +1,86 @@
+.coverage-preview-outage { --coverage-preview-color: #a64855; }
+.coverage-preview-expansion { --coverage-preview-color: #1b7168; }
+.coverage-preview-key {
+  position: absolute;
+  z-index: 620;
+  left: 13px;
+  bottom: 31px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  max-width: min(430px, calc(100% - 40px));
+  padding: 5px 7px 5px 8px;
+  border: 1px solid #d7e0e7;
+  border-left: 2px solid var(--coverage-preview-color);
+  border-radius: 2px;
+  background: rgba(255, 255, 255, .97);
+  color: #30485a;
+  font-size: 10px;
+  line-height: 1.5;
+}
+.coverage-preview-status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  font-variant-numeric: tabular-nums;
+}
+.coverage-preview-origin-key,
+.coverage-preview-site-key {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.coverage-preview-origin-key::before,
+.coverage-preview-site-key::before {
+  box-sizing: border-box;
+  width: 8px;
+  height: 8px;
+  border: 1.2px solid var(--coverage-preview-color);
+  border-radius: 50%;
+  content: "";
+}
+.coverage-preview-origin-key::before {
+  background: var(--coverage-preview-color);
+}
+.coverage-preview-unmapped {
+  color: #687d8b;
+}
+.coverage-preview-actions {
+  display: flex;
+  flex: none;
+  gap: 3px;
+}
+.coverage-preview-actions button {
+  height: auto;
+  min-height: 24px;
+  padding: 2px 5px;
+  border: 1px solid #dce5ec;
+  border-radius: 2px;
+  background: white;
+  color: #3e5e76;
+  font-size: inherit;
+}
+.coverage-preview-actions button:hover {
+  background: #edf4f8;
+}
+.coverage-preview-actions button:focus-visible {
+  outline: 2px solid #375f7d;
+  outline-offset: 1px;
+}
+.coverage-preview-badge {
+  display: grid;
+  place-items: center;
+  box-sizing: border-box;
+  border: 1.5px solid #fff;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1px var(--coverage-preview-color);
+  background: var(--coverage-preview-color);
+  color: white;
+  font-size: 10px;
+  font-weight: 700;
+  pointer-events: none;
+}
+@media (max-width: 560px) {
+  .coverage-preview-key { left: 7px; bottom: 25px; gap: 4px; padding: 4px 5px; font-size: 9px; }
+  .coverage-preview-actions button { min-height: 21px; }
+}

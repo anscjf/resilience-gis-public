@@ -3,6 +3,7 @@ from pathlib import Path
 import math
 import sys
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -119,6 +120,17 @@ class PlanningAPIContractTests(unittest.TestCase):
             self.assertAlmostEqual(event['baseline_weighted_coverage_pct'], baseline['weighted_coverage_pct'])
             self.assertAlmostEqual(event['retained_weighted_coverage_pct'] + event['weighted_coverage_loss_pp'],
                                    baseline['weighted_coverage_pct'])
+        expansion, = cross['expansion']['portfolios']
+        self.assertEqual(expansion['roles'], ['robust'])
+        self.assertEqual(expansion['candidates_examined'], 25)
+        self.assertEqual(expansion['baseline']['worst_weighted_coverage_pct'], robust['worst_weighted_coverage_pct'])
+        self.assertEqual(len(expansion['alternatives']), 3)
+        for alternative in expansion['alternatives']:
+            self.assertEqual(set(alternative['selected_ids']), {*robust['selected_ids'], alternative['added_candidate_id']})
+            self.assertNotIn(alternative['added_candidate_id'], robust['selected_ids'])
+            self.assertGreaterEqual(alternative['worst_weighted_coverage_gain_pp'], 0)
+            self.assertEqual(alternative['worst_weighted_coverage_pct'],
+                             min(row['weighted_coverage_pct'] for row in alternative['scenarios'].values()))
 
     def test_robust_selection_stays_fixed_and_paths_follow_display_condition(self):
         for condition, count in (('normal', 10), ('heat', 8), ('ice', 7)):
@@ -328,6 +340,63 @@ class RobustSearchTests(unittest.TestCase):
             self.assertEqual(closure['retained_covered_sample_points'], 0)
             self.assertEqual(closure['retained_weighted_coverage_pct'], 0)
             self.assertAlmostEqual(closure['weighted_coverage_loss_pp'], 200 / 3)
+
+    def test_expansion_uses_outside_priority_then_worst_gain_and_keeps_sites(self):
+        context = self.context(['a', 'b', 'c', 'd'], [1, 2, 5])
+        context['demands'] = [{'id': key} for key in ('s1', 's2', 's3')]
+        context['station_buffer_eligible'] = np.array([False, False, True, False])
+        for candidate, status in zip(context['candidates'], ('inside', 'inside', 'outside', 'outside')):
+            candidate['station_buffer_500m'] = {'status': status}
+        normal = np.array([[5, np.inf, 5, np.inf], [np.inf, 5, np.inf, 5], [np.inf, 5, np.inf, np.inf]])
+        ice = normal.copy()
+        ice[:, 3] = np.inf
+        matrices = {'normal': normal, 'heat': normal, 'ice': ice}
+        baseline = {condition: {'covered_sample_points': 1, 'weighted_coverage_pct': 12.5}
+                    for condition in matrices}
+        robust = {'id': 'robust', 'selected_ids': ['a'], 'scenarios': baseline,
+                  'worst_weighted_coverage_pct': 12.5, 'worst_conditions': list(matrices)}
+        rows = [{**robust, 'id': 'reference'}, robust]
+        service = PlanningService()
+        portfolio, = service._expansion_audit(context, matrices, 5, rows, 'reference')['portfolios']
+        self.assertEqual(portfolio['roles'], ['current', 'robust'])
+        self.assertEqual(portfolio['status'], 'ready')
+        self.assertEqual(portfolio['candidates_examined'], 3)
+        outside, high_coverage, seasonal = portfolio['alternatives']
+        self.assertEqual([row['added_candidate_id'] for row in portfolio['alternatives']], ['c', 'b', 'd'])
+        self.assertTrue(outside['added_candidate_outside_eligible'])
+        self.assertEqual(outside['worst_weighted_coverage_gain_pp'], 0)
+        self.assertEqual(high_coverage['selected_ids'], ['a', 'b'])
+        self.assertEqual(high_coverage['worst_weighted_coverage_gain_pp'], 87.5)
+        self.assertEqual(high_coverage['scenarios']['ice']['newly_covered_origin_ids'], ['s2', 's3'])
+        self.assertEqual(high_coverage['scenarios']['ice']['covered_sample_points'], 3)
+        self.assertFalse(seasonal['added_candidate_outside_eligible'])
+        self.assertEqual(seasonal['scenarios']['normal']['newly_covered_origin_ids'], ['s2'])
+        self.assertEqual(seasonal['scenarios']['ice']['newly_covered_origin_ids'], [])
+
+        context.pop('station_buffer_eligible')
+        portfolio, = service._expansion_audit(context, matrices, 5, rows, None)['portfolios']
+        self.assertEqual([row['added_candidate_id'] for row in portfolio['alternatives']], ['b', 'c', 'd'])
+
+    def test_expansion_reports_capacity_and_exhausted_candidates(self):
+        context = self.context(['a', 'b'], [1])
+        context['demands'] = [{'id': 's1'}]
+        matrices = {key: np.full((1, 2), 5) for key in ('normal', 'heat', 'ice')}
+        baseline = {condition: {'covered_sample_points': 1, 'weighted_coverage_pct': 100}
+                    for condition in matrices}
+        robust = {'id': 'robust', 'selected_ids': ['a'], 'scenarios': baseline,
+                  'worst_weighted_coverage_pct': 100, 'worst_conditions': list(matrices)}
+        service = PlanningService()
+        with patch('planning_service.MAX_HUB_COUNT', 1):
+            portfolio, = service._expansion_audit(context, matrices, 5, [robust], None)['portfolios']
+        self.assertEqual(portfolio['status'], 'hub_limit_reached')
+        self.assertEqual(portfolio['candidates_examined'], 0)
+        self.assertEqual(portfolio['alternatives'], [])
+
+        robust['selected_ids'] = ['a', 'b']
+        portfolio, = service._expansion_audit(context, matrices, 5, [robust], None)['portfolios']
+        self.assertEqual(portfolio['status'], 'no_remaining_candidates')
+        self.assertEqual(portfolio['candidates_examined'], 0)
+        self.assertEqual(portfolio['alternatives'], [])
 
 
 if __name__ == '__main__':

@@ -416,12 +416,18 @@
       + escape(conditions[event.condition]+'에 '+shortId(event.candidate_id)+'번 중단 시 '
         + format(event.retained_covered_sample_points,0,'곳')+' 도달 · 가중 도달률 '
         + percent(event.retained_weighted_coverage_pct,2))+'</p>' : '';
+    const expansion = comparison?.cross_comparison?.expansion?.portfolios?.find(portfolio=>portfolio.roles.includes('robust'));
+    const next = expansion?.alternatives?.[0];
+    const expansionNote = next ? '<p class="fine note"><b>거점 한 곳 추가</b> · '
+      + escape('강건안 유지 · 후보 '+shortId(next.added_candidate_id)+' 추가 · 최저 가중 도달률 '
+        + percent(expansion.baseline.worst_weighted_coverage_pct,2)+' → '+percent(next.worst_weighted_coverage_pct,2))
+      + '</p>' : '';
     const audit = header(3, '조건 비교와 자료', '기후조건별 결과 확인',
       area + (comparisonAvailable ? '' : ' · 현재 선정 결과'))
       + (test || '<p class="lede">' + escape(condition + ' 결과 · 도달 표본 ' + reach
         + ' · 도달률 ' + percent(coverage.sample_coverage_pct)) + '</p>')
       + (!comparisonAvailable ? '<p class="fine note">다른 선정 조합과의 교차 비교 자료 미확보</p>' : '')
-      + outageNote + sensitivityTable(comparison)
+      + outageNote + expansionNote + sensitivityTable(comparison)
       + (climate.length ? '<section class="block"><h3>시나리오 적용 조건</h3>' + specs(climate) + '</section>' : '')
       + sources;
 

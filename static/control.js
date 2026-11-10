@@ -1332,6 +1332,7 @@ async function loadCached(areaId='dongjak',{record}={}){
    const saved=record.snapshot,current=S.result.analysis_snapshot;
    const label=!saved?.run_id?'기록 조건으로 다시 계산했습니다.'
     :saved.run_id===current?.run_id?'기록과 재현 ID가 일치합니다.'
+    :saved.schema_version!==current?.schema_version?'현재 기준으로 다시 계산했습니다. 재현 ID 산정 방식이 다릅니다.'
     :saved.dataset_id!==current?.dataset_id?'현재 자료로 다시 계산했습니다. 자료 버전이 다릅니다.'
     :saved.model_version!==current?.model_version?'현재 모델로 다시 계산했습니다. 모델 버전이 다릅니다.'
     :'현재 조건으로 다시 계산했습니다. 재현 ID가 다릅니다.';

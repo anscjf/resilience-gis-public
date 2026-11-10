@@ -101,6 +101,7 @@ jobs:
           assert coverage.get('total_sample_points', 0) > 0
           assert 0 <= coverage['covered_sample_points'] <= coverage['total_sample_points']
           snapshot = result['analysis_snapshot']
+          assert snapshot['schema_version'] == 2
           assert len(snapshot['run_id']) == len(snapshot['dataset_id']) == 64
           assert snapshot['sample_count'] == coverage['total_sample_points']
           print(json.dumps({'selected_ids': selected,
@@ -140,6 +141,12 @@ jobs:
           outage = cross['outage']['portfolios'][0]
           assert outage['roles'] == ['robust'] and len(outage['events']) == 9
           assert outage['worst_event']['retained_covered_sample_points'] == 4
+          expansion = cross['expansion']['portfolios'][0]
+          assert expansion['roles'] == ['robust'] and expansion['candidates_examined'] == 25
+          best = expansion['alternatives'][0]
+          assert best['added_candidate_id'] == 'hub_19'
+          assert len(best['scenarios']['ice']['newly_covered_origin_ids']) == 3
+          assert abs(best['worst_weighted_coverage_pct'] - 43.2896) < 0.0001
           print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
           PY
 

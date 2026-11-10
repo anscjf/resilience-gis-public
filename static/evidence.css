@@ -279,8 +279,21 @@
 .evidence-outage-head{display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:4px 10px;padding:5px 0}
 .evidence-outage-head h4{font-size:12px;color:#304e61}
 .evidence-outage-head p{font-size:10px;color:#8a5036}
-.map-workspace #evidence-wrap .evidence-outage-matrix{min-width:410px}
+.map-workspace #evidence-wrap .evidence-outage-matrix{min-width:530px;table-layout:fixed}
+.evidence-outage-matrix thead th:first-child{width:20%}
 .map-workspace #evidence-wrap .evidence-outage-low{background:#fbf0e9;color:#844429}
+.evidence-coverage-cell{width:100%;height:auto;min-height:37px;padding:4px 6px;white-space:normal;background:transparent;border:1px solid transparent;color:inherit;text-align:center}
+.evidence-coverage-cell:hover,.evidence-coverage-cell[aria-pressed=true]{border-color:#b4ced0;background:#eaf5f3}
+.evidence-coverage-cell:focus-visible{outline-offset:-1px}
+.map-workspace #evidence-wrap .evidence-expansion-matrix{min-width:640px;table-layout:fixed}
+.evidence-expansion-matrix thead th:first-child{width:16%}
+.evidence-expansion-matrix thead th:last-child{width:18%}
+.map-workspace #evidence-wrap .evidence-expansion-matrix .evidence-expansion-best>*{background:#edf7f4}
+@media(max-width:460px){
+  .evidence-nav{align-items:flex-start}
+  .evidence-nav>div{flex-wrap:wrap;gap:0 8px}
+  .evidence-nav button[data-evidence-view]{height:31px;font-size:10px}
+}
 .evidence-id-list {
   max-width: 140px;
 }

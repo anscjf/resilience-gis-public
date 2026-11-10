@@ -11,7 +11,7 @@ from weakref import ref
 from urban_support_data import get_support_layers
 
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 _DATASET_CACHE_LIMIT = 16
 _DATASET_CACHE = OrderedDict()
 _CACHE_LOCK = Lock()
@@ -20,6 +20,10 @@ _SOURCE_FIELDS = (
     "reference_year", "reference_years", "retrieved", "scope", "license",
 )
 _EXTENT_LAYERS = ("sampling_extent", "analysis_boundary", "collection_extent")
+_NATIONAL_EXTENT_DEFINITIONS = {
+    "analysis_boundary": ("analysis_radius_not_administrative_boundary", "epsg5179_circle_quad_segs64_v1"),
+    "collection_extent": ("collection_extent_not_administrative_boundary", "epsg5179_square_v1"),
+}
 _VALIDATION_FIELDS = (
     "algorithm", "verified", "combinations_total", "combinations_checked",
     "tied_best_count", "objective",
@@ -87,6 +91,43 @@ def _describe_extent(bootstrap, extents):
     }
 
 
+def _geometry_inputs(bootstrap, layers, extents, rail):
+    """Hash exact source geometry or the inputs that define projected geometry."""
+    inputs = {
+        name: {"scheme": "source_geojson_v1", "source": collection}
+        for name, collection in extents.items()
+    }
+    center = bootstrap.get("center")
+    radius = bootstrap.get("radius_m")
+    if center and radius and str(bootstrap.get("area_id", "")).startswith("area_"):
+        for name, (kind, scheme) in _NATIONAL_EXTENT_DEFINITIONS.items():
+            features = (extents.get(name) or {}).get("features", [])
+            properties = features[0].get("properties", {}) if len(features) == 1 else {}
+            if (properties.get("kind"), properties.get("distance_crs"), properties.get("radius_m")) == (
+                kind, "EPSG:5179", radius
+            ):
+                inputs[name] = {"scheme": scheme, "center_lat_lon": center, "radius_m": radius}
+
+    rail_coverage = layers.get("station_buffer_coverage")
+    if rail_coverage:
+        collection = inputs.get("collection_extent") or {}
+        district = [
+            feature["geometry"] for feature in (layers.get("district") or {}).get("features", [])
+            if (feature.get("geometry") or {}).get("type") in {"Polygon", "MultiPolygon"}
+        ]
+        if collection.get("scheme") == "epsg5179_square_v1" and rail.get("distance_crs") == "EPSG:5179":
+            inputs["station_buffer_coverage"] = {"scheme": "rail_collection_extent_v1", "extent": collection}
+        elif district and rail.get("distance_crs") == "EPSG:5186" and rail.get("catalog_source"):
+            inputs["station_buffer_coverage"] = {
+                "scheme": "epsg5186_district_buffer_quad_segs16_v1",
+                "district_geometry": district,
+                "radius_m": rail.get("radius_m"),
+            }
+        else:
+            inputs["station_buffer_coverage"] = {"scheme": "source_geojson_v1", "source": rail_coverage}
+    return inputs
+
+
 def _dataset(gis, area_id):
     key = (ref(gis), area_id)
     with _CACHE_LOCK:
@@ -105,25 +146,31 @@ def _dataset(gis, area_id):
         candidates, origins = context["candidates"], context["demand_points"]
         terrain = bootstrap.get("terrain_coverage")
         status = bootstrap.get("data_status", {})
-        result = {
-            "dataset_id": _digest({
-                "schema_version": SCHEMA_VERSION,
-                "area_id": area_id,
-                "network_sha256": network_sha256,
+        geometry = _geometry_inputs(bootstrap, layers, extents, rail)
+        support_coverage = support.get("availability", {})
+        components = {
+            "network": network_sha256,
+            "observations": _digest({
                 "candidates": candidates,
                 "origins": origins,
                 "legacy_distances": context.get("distance_matrix_m"),
                 "legacy_wheelchair_distances": context.get("wheelchair_distance_matrix_m"),
-                "extents": extents,
+            }),
+            "geometry_inputs": _digest(geometry),
+            "rail": _digest({
                 "rail_points": layers.get("stations"),
                 "rail_buffer_points": layers.get("station_buffer_points"),
-                "rail_buffer_coverage": layers.get("station_buffer_coverage"),
                 "rail_buffer_reference": rail,
-                "sources": sources,
-                "terrain_coverage": terrain,
-                "data_status": status,
-                "support": support,
             }),
+            "sources": _digest(sources),
+            # Coverage summaries and support diagnostics describe the runtime
+            # display. The observations and availability below drive analysis.
+            "support": _digest({"layers": support.get("layers", {}), "availability": support_coverage}),
+        }
+        result = {
+            "dataset_id": _digest({"schema_version": SCHEMA_VERSION, "area_id": area_id, "inputs": components}),
+            "fingerprint_components": components,
+            "fingerprint_geometry_schemes": {name: item["scheme"] for name, item in geometry.items()},
             "network_sha256": network_sha256,
             "network_digest_basis": network_basis,
             "candidate_count": len(candidates),
@@ -132,7 +179,8 @@ def _dataset(gis, area_id):
             "prepared_at": bootstrap.get("prepared_at"),
             "terrain_coverage": terrain,
             "data_status": status,
-            "support_coverage": support.get("availability", {}),
+            "support_coverage": support_coverage,
+            "station_buffer_reference": rail,
             "sources": [{field: row[field] for field in _SOURCE_FIELDS if row.get(field) is not None}
                         for row in sources],
         }
