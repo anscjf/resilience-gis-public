@@ -21,6 +21,7 @@ import pandas as pd
 from sklearn.cluster import KMeans
 from sklearn.preprocessing import StandardScaler
 
+from gis_layers import STATION_BUFFER_M, candidate_station_buffer
 
 ROOT = Path(__file__).resolve().parent
 LOCAL_DATA = ROOT / "data" / "ai_region_features_2024.geojson"
@@ -216,6 +217,38 @@ def _county_prices(candidates):
 
 
 PRIORITY_MULTIPLIER = 2.0
+STATION_BUFFER_POLICY = "maximize_verified_outside_with_sample_reach_then_objective"
+
+
+def set_station_buffer_reach(context, reachable, scope):
+    if not context.get("prefer_outside_station_500m"):
+        return None
+    eligible = np.asarray([
+        candidate["station_buffer_500m"]["status"] == "outside" and bool(reach)
+        for candidate, reach in zip(context["candidates"], reachable)
+    ], dtype=bool)
+    context["station_buffer_eligible"] = eligible
+    context["station_buffer_reach_scope"] = scope
+    for candidate, value in zip(context["candidates"], eligible):
+        candidate["station_buffer_preference_eligible"] = bool(value)
+    return eligible
+
+
+def station_buffer_preference(context, selected):
+    eligible = context.get("station_buffer_eligible")
+    if eligible is None:
+        return None
+    statuses = [candidate["station_buffer_500m"]["status"] for candidate in context["candidates"]]
+    selected_statuses = [statuses[j] for j in selected]
+    keys = ("inside", "outside", "unknown")
+    return {"radius_m": STATION_BUFFER_M, "policy": STATION_BUFFER_POLICY,
+            "reach_scope": context["station_buffer_reach_scope"],
+            "candidate_counts": {key: statuses.count(key) for key in keys},
+            "eligible_candidate_count": int(eligible.sum()),
+            "selected_counts": {key: selected_statuses.count(key) for key in keys},
+            "selected_eligible_count": int(eligible[list(selected)].sum()),
+            "used_in_selection": bool(eligible.any() and not eligible.all()),
+            "reference": context.get("station_buffer_reference", {})}
 
 
 def _linked_neighborhood(point, metric):
@@ -628,7 +661,7 @@ class AIEngine:
                         for key in DEFAULT_WEIGHTS}
         if price_weight_basis['source_granularity'] == 'county':
             availability['price']['label'] = '시군구 아파트 단위가격 상대점수'
-        return {"raw": context, "candidates": candidates, "demands": demands,
+        prepared = {"raw": context, "candidates": candidates, "demands": demands,
                 "distances": distances, "demand_weights": demand_weights,
                 "gap_weights": gap_weights, "slope_quality": slope_quality,
                 "price_quality": price_quality, "price_reliable": price_reliable,
@@ -641,6 +674,18 @@ class AIEngine:
                 "demand_weight_basis": demand_weight_basis,
                 "priority_origins": priority_origins,
                 "available_social_metrics": available_social, "missing_social_metrics": missing_metrics}
+        if payload.get("prefer_outside_station_500m", False):
+            bootstrap = self.gis.bootstrap()
+            for candidate, measured in zip(candidates, candidate_station_buffer(bootstrap, candidates)):
+                candidate["station_buffer_500m"] = {
+                    "status": measured["station_buffer_status"],
+                    "distance_m": measured["station_buffer_distance_m"],
+                    "nearest_station_name": measured["station_buffer_nearest_name"],
+                }
+            prepared["prefer_outside_station_500m"] = True
+            prepared["station_buffer_reference"] = bootstrap.get("station_buffer_reference", {})
+            set_station_buffer_reach(prepared, np.any(distances <= radius, axis=0), "current_condition")
+        return prepared
 
     @staticmethod
     def _evaluate(indices: tuple[int, ...], c: dict) -> dict:
@@ -695,6 +740,10 @@ class AIEngine:
         alternate_ids = [str(c["candidates"][j]["id"]) for j in alternative]
         difference = 100 * (a["score"] - b["score"])
         tied = abs(difference) <= 1e-8
+        station_current = station_buffer_preference(c, current)
+        station_alternative = station_buffer_preference(c, alternative)
+        station_advantage = (station_current["selected_eligible_count"] - station_alternative["selected_eligible_count"]
+                             if station_current else 0)
         return {
             "scope": scope, "hub_count": len(current),
             "current_ids": current_ids, "alternative_ids": alternate_ids,
@@ -712,7 +761,12 @@ class AIEngine:
             "current_mean_covered_distance_m": a["mean_distance_m"],
             "alternative_mean_covered_distance_m": b["mean_distance_m"],
             "weighted_score_tied": tied,
+            **({"station_buffer_current_eligible_count": station_current["selected_eligible_count"],
+                "station_buffer_alternative_eligible_count": station_alternative["selected_eligible_count"]}
+               if station_current else {}),
             "explanation": (
+                f"도달 가능한 역 500m 밖 거점 수를 먼저 비교했습니다. 현재 조합이 {station_advantage}곳 더 많습니다."
+                if station_advantage > 0 else
                 "가중점수가 동점입니다. 도달 표본수·도달 표본 평균거리·후보순서로 순위를 구분했습니다."
                 if tied else f"동일한 거점 수에서 현재 조합의 가중점수가 대안보다 {abs(difference):.3f}점 {'높습니다' if difference > 0 else '낮습니다'}."
             ),
@@ -872,12 +926,15 @@ class AIEngine:
         # Keep scalar ranks only. Full arrays are needed for the handful of
         # selected/counterfactual sets, not for every exact-search combination.
         cache: dict[tuple[int, ...], tuple] = {}
+        station_eligible = c.get("station_buffer_eligible")
+        objective_index = int(station_eligible is not None)
 
         def evaluate(indices: tuple[int, ...]) -> dict:
             return self._evaluate(indices, c)
 
         def metrics(indices: tuple[int, ...]) -> tuple:
-            return self._fitness_key(indices, evaluate(indices))[:3]
+            values = self._fitness_key(indices, evaluate(indices))[:3]
+            return (int(station_eligible[list(indices)].sum()), *values) if station_eligible is not None else values
 
         def key(indices: tuple[int, ...]) -> tuple:
             if indices not in cache:
@@ -893,13 +950,13 @@ class AIEngine:
             best, checked = greedy_swap_site_sets(tuple(range(m)), k,
                                                    lambda batch: [metrics(columns) for columns in batch], 256)
             cache.update(checked)
-            history.append({"generation": 0, "best": 100 * checked[best][0],
-                            "mean": 100 * math.fsum(value[0] for value in checked.values()) / len(checked)})
+            history.append({"generation": 0, "best": 100 * checked[best][objective_index],
+                            "mean": 100 * math.fsum(value[objective_index] for value in checked.values()) / len(checked)})
             validation.update(combinations_checked=len(checked), ga_found_optimum=None, refined_by_exact=False)
         elif algorithm == "exact":
             best = max(itertools.combinations(range(m), k), key=key)
             history.append({"generation": 0, "best": 100 * evaluate(best)["score"],
-                            "mean": 100 * math.fsum(value[0] for value in cache.values()) / combinations})
+                            "mean": 100 * math.fsum(value[objective_index] for value in cache.values()) / combinations})
             validation.update(verified=True, combinations_checked=combinations, ga_found_optimum=None,
                               refined_by_exact=False)
         else:
@@ -914,8 +971,8 @@ class AIEngine:
             for generation in range(generations + 1):
                 ranked = sorted(population, key=key, reverse=True)
                 best = ranked[0]
-                history.append({"generation": generation, "best": 100 * cache[best][0],
-                                "mean": 100 * float(np.mean([cache[s][0] for s in ranked]))})
+                history.append({"generation": generation, "best": 100 * cache[best][objective_index],
+                                "mean": 100 * float(np.mean([cache[s][objective_index] for s in ranked]))})
                 if generation == generations or wanted == combinations:
                     break
                 elite_n = max(1, min(wanted, int(math.ceil(wanted * 0.10))))
@@ -944,9 +1001,10 @@ class AIEngine:
             ga_best = best
             validation["ga_best_score"] = 100 * evaluate(ga_best)["score"]
             exact_best = max(itertools.combinations(range(m), k), key=key)
-            found = abs(cache[ga_best][0] - cache[exact_best][0]) <= 1e-10
+            found = (cache[ga_best][:objective_index] == cache[exact_best][:objective_index]
+                     and abs(cache[ga_best][objective_index] - cache[exact_best][objective_index]) <= 1e-10)
             validation.update(verified=True, combinations_checked=combinations,
-                              exact_best_score=100 * cache[exact_best][0],
+                              exact_best_score=100 * cache[exact_best][objective_index],
                               ga_found_optimum=found, refined_by_exact=not found)
             best = exact_best
         result = evaluate(best)
@@ -1072,6 +1130,9 @@ class AIEngine:
             assumptions.append("요청 이동조건에 맞는 실제 연결 경로 형상이 제공되지 않아 연결선을 만들지 않았습니다.")
         if np.ptp(c["vehicle_quality"]) <= 1e-12:
             assumptions.append("이번 후보들의 차량 접근 적합도가 동일하여 차량 기준은 후보 간 순위를 구분하지 않습니다.")
+        station_preference = station_buffer_preference(c, best)
+        if station_preference:
+            assumptions.append("표본에 도달할 수 있고 역 대표좌표에서 직선거리 500m 밖임이 확인된 거점 수를 먼저 최대화합니다. 그 수가 같은 조합끼리 기존 평가점수를 비교합니다.")
         scope = "현재 후보집합과 지정 목적함수 안의 전수검사 최적 조합" if validation["verified"] else "유전알고리즘 입지 탐색 결과(전역최적 미검증)"
         return _native({
             "selected": selected, "candidates": all_candidates, "selected_ids": selected_ids,
@@ -1088,6 +1149,7 @@ class AIEngine:
             "requested_weights": c["requested_weights"],
             "criterion_availability": c["criterion_availability"], "demand_mode": c["demand_mode"],
             "demand_weight_basis": c["demand_weight_basis"],
+            **({"station_buffer_preference": station_preference} if station_preference else {}),
             "price_weight_basis": c["price_weight_basis"],
             "excluded_criteria": c["excluded_criteria"],
             "available_social_metrics": c["available_social_metrics"],
@@ -1120,7 +1182,8 @@ class AIEngine:
                                                  else "base_sample_weights_only"),
                        "score_scopes": {"candidate_single_score": "한 후보만 설치한 경우의 동일 목적함수 점수",
                                         "combination_objective_score": "선정한 k개 후보의 중복 없는 표본 도달편익과 평균 부지 적합도의 점수",
-                                        "rank": "단독점수·도달 표본수·도달 표본 평균거리·후보순서에 따른 순위"},
+                                        "rank": ("역 500m 밖에서 표본에 도달하는 후보를 우선한 뒤 단독점수로 비교"
+                                                 if station_preference else "단독점수·도달 표본수·도달 표본 평균거리·후보순서에 따른 순위")},
                        "candidate_selection_explanation": "단독순위와 조합선정은 다를 수 있습니다. 미선정 후보는 해당 후보를 반드시 포함한 동일 거점 수 조합과 비교합니다.",
                        "non_discriminating_criteria": constant_criteria,
                        "non_discriminating_details": constant_details,

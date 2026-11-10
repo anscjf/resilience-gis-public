@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.6.0",
+    version="3.7.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -145,6 +145,7 @@ class OptimizeRequest(BaseModel):
     max_abs_grade: float | None = Field(None, gt=0)
     transit_mode: Literal['rail', 'combined'] = 'rail'
     transit_walk_min: float = Field(5, ge=1, le=30)
+    prefer_outside_station_500m: bool = False
 
     @model_validator(mode='after')
     def robust_uses_time(self):
@@ -409,6 +410,7 @@ def export_geojson(request: OptimizeRequest):
         "summary": result.get("summary"),
         "sources": result.get('sources', areas().engines(request.area_id)[0].bootstrap().get("sources", [])),
         "coverage_metrics": result.get('coverage_metrics'),
+        "station_buffer_preference": result.get('station_buffer_preference'),
         "assumptions": result.get('assumptions', []),
         "data_quality": result.get('data_quality', {}),
     }

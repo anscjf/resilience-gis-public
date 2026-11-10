@@ -32,7 +32,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
  .map-workspace .fixed-comparison td{height:30px;font-size:12px}
 }
 
-.map-scenarios{position:absolute;top:14px;left:17px;z-index:650;display:flex;gap:1px;padding:2px;border:1px solid #cad4dc;background:#fff}
+.map-scenarios{position:absolute;top:14px;left:17px;z-index:650;max-width:calc(100% - 255px);padding:2px;border:1px solid #cad4dc;background:#fff}
+.scenario-buttons{display:flex;gap:1px}
+.map-scenario-summary{display:block;margin:2px 4px 3px;padding:5px 4px 0;border-top:1px solid #e4e9ed;color:#42596a;font-size:10px;line-height:1.55;word-break:keep-all}
+.map-scenario-summary span{display:block;color:#647481}
 .map-scenarios button{height:26px;border:0;padding:0 10px;color:#496379;font-size:11px}
 .map-scenarios button[aria-pressed="true"]{color:#fff;background:#244b68}
 .map-scenarios button[data-map-condition="heat"][aria-pressed="true"]{background:#9f5429}
@@ -62,6 +65,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
 .map-scope-caption{margin:0 0 12px;color:#344956;font-size:11px;font-weight:700}
 .legend-priority{display:grid;gap:3px;margin:10px 0 0;padding:6px 8px;border-left:3px solid #64264f;background:#f7eef4;color:#64264f;font-size:10px;line-height:1.5}
 .legend-priority small{font-size:inherit;color:#68616b}
+.station-buffer-option{display:flex;align-items:center;gap:7px;margin-top:12px;color:#536b7d;font-size:11px;cursor:pointer}
+.station-buffer-option input{width:13px;height:13px;margin:0;accent-color:#315e80}
 .matrix-grid .priority-cell{box-shadow:inset 0 0 0 2px #64264f}
 .legend-support .missing-thematic{width:12px;height:12px;border:1px dashed #a39e99;border-radius:0;background:#f6f6f6}
 .legend-support .analysis-circle-line{width:15px;height:0;border-top:2px solid #405965;border-radius:0}
@@ -94,7 +99,7 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
  .analysis-mode .canvas-actions #focus-selection{display:none}
 }
 @media(max-width:560px){
- .map-scenarios{top:8px;left:8px}
+ .map-scenarios{top:8px;left:8px;max-width:calc(100% - 146px)}
  .map-scenarios button{height:23px;padding:0 7px;font-size:10px}
  .regional-legend,.legend-coverage-note{font-size:8px}
  .map-workspace .result-tabs{gap:10px}
