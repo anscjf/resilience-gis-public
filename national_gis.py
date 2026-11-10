@@ -7,6 +7,7 @@ statistics service attaches observations at their original spatial granularity.
 from __future__ import annotations
 
 from pathlib import Path
+from datetime import datetime, timezone
 import base64
 import hashlib
 import io
@@ -1018,8 +1019,9 @@ class NationalGISManager:
             "약30m DEM의 지형경사와 도로 끝점 표고차는 실제 보도 경사·턱·결빙 관측값이 아니다.",
             "기후·보행속도·DRT 대기시간은 시연 가정이며 운영 성과나 건강영향을 입증하지 않는다."]
         if terrain_error:assumptions.append(terrain_error)
-        sources=[dict(name="실제 도로·보행로·건물·시설",publisher="OpenStreetMap contributors",url="https://www.openstreetmap.org/copyright",method="공식 Map API 영역 분할·원본 XML 영속 캐시",retrieved="2026-11-03",license="ODbL")]
-        if hillshade:sources.append(dict(name="실제 표고·지형경사",publisher="Mapzen Terrain Tiles / USGS",url="https://registry.opendata.aws/terrain-tiles/",method="Terrarium z12 DEM → EPSG:5179 30m 격자",retrieved="2026-11-03"))
+        prepared_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        sources=[dict(name="실제 도로·보행로·건물·시설",publisher="OpenStreetMap contributors",url="https://www.openstreetmap.org/copyright",method="공식 Map API 영역 분할·원본 XML 영속 캐시",license="ODbL")]
+        if hillshade:sources.append(dict(name="실제 표고·지형경사",publisher="Mapzen Terrain Tiles / USGS",url="https://registry.opendata.aws/terrain-tiles/",method="Terrarium z12 DEM → EPSG:5179 30m 격자"))
         network_stats=dict(walk_nodes=len(W),walk_edges=W.number_of_edges(),drive_nodes=len(V),drive_edges=V.number_of_edges(),candidate_count=len(candidates),demand_count=len(demand),area=name,distance_crs="EPSG:5179",graph_direction="보행 양방향, 차량 OSM 일방통행 반영")
         layers=dict(district=fc(),dongs=fc(),prices=fc(),terrain=terrain_layer,terrain_missing=terrain_missing,
                     roads=fc(road_features),stations=fc([feat({"type":"Point","coordinates":[s["lon"],s["lat"]]},s) for s in stations]),buildings=fc(buildings),landmarks=fc(landmarks),roadlabels=fc(roadlabels))
@@ -1030,7 +1032,8 @@ class NationalGISManager:
         origins=[{k:v for k,v in d.items() if k in {"id","name","lon","lat","node_id"}} for d in demand[:3]]
         bootstrap=dict(area_id=area_id,area_name=name,region_name=name,region_code=region_code,layers=layers,hubs=candidates,candidates=candidates,
                        demand_points=demand,origins=origins,destinations=destinations,projectcenter=[lat,lon],center=[lat,lon],bounds=[[bounds[1],bounds[0]],[bounds[3],bounds[2]]],
-                       graph_coverage_bbox=bounds,radius_m=radius,sources=sources,assumptions=assumptions,network_stats=network_stats,availability=availability,data_status=data_status)
+                       graph_coverage_bbox=bounds,radius_m=radius,sources=sources,assumptions=assumptions,network_stats=network_stats,availability=availability,data_status=data_status,
+                       prepared_at=prepared_at)
         self._set_extent(bootstrap, lat, lon, radius)
         if hillshade:bootstrap["hillshade"]=hillshade
         if coverage:bootstrap["terrain_coverage"]=coverage
@@ -1045,7 +1048,7 @@ class NationalGISManager:
                    extent_kind="projected_square_not_administrative_boundary",analysis_crs="EPSG:5179",output_crs="EPSG:4326",network_stats=network_stats,
                    raw_osm_parts=len(paths),raw_osm_nodes=len(nodes),raw_osm_ways=len(ways),buildings=len(buildings),landmarks=len(landmarks),stations=len(stations),
                    layer_counts={k:len(v["features"]) for k,v in layers.items()},availability=availability,data_status=data_status,sources=sources,limitations=assumptions,
-                   preparation_seconds=round(time.monotonic()-started,2),terrain_error=terrain_error,terrain_coverage=coverage))
+                   prepared_at=prepared_at,preparation_seconds=round(time.monotonic()-started,2),terrain_error=terrain_error,terrain_coverage=coverage))
         # Completion marker is written last, so incomplete acquisition is never presented as ready.
         write_json(folder/"bootstrap.json",bootstrap)
 

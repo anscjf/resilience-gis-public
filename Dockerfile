@@ -25,7 +25,7 @@ RUN groupadd --gid 1000 gis \
 # Explicit runtime allowlist: reports, launchers and credentials are never copied.
 COPY app.py ai_engine.py gis_engine.py national_gis.py national_stats.py \
      area_service.py region_search.py gis_layers.py deploy_server.py \
-     climate_accessibility.py urban_support_data.py planning_service.py housing_prices.py neighborhood_layers.py ./
+     climate_accessibility.py urban_support_data.py planning_service.py housing_prices.py neighborhood_layers.py analysis_snapshot.py ./
 COPY static/ ./static/
 COPY --chown=1000:1000 data/ ./data/
 RUN chmod -R u+rwX,go+rX /app/data

@@ -137,7 +137,8 @@
   function sourceRecords(payload, result) {
     const catalog = result.station_buffer_preference?.reference?.catalog_source;
     const records = new Map();
-    for (const source of [...list(result.sources), ...list(payload.sources), ...(catalog ? [catalog] : [])]) {
+    for (const source of [...list(result.analysis_snapshot?.sources), ...list(result.sources),
+      ...list(payload.sources), ...(catalog ? [catalog] : [])]) {
       if (!source || typeof source !== 'object') continue;
       const name = source.name || source.title || source.publisher;
       if (!name) continue;
@@ -358,6 +359,7 @@
     const pointEvidence = result.selection_evidence || result.robust?.selection_evidence
       || comparison?.fixed_site_comparison?.selection_evidence;
 
+    const runId=result.analysis_snapshot?.run_id;
     const overview = header(1, '분석 현황', title, area + ' · ' + measure.mode)
       + summaries([
         ['후보 중 선정', format(selectedSites.length) + ' / ' + format(totalCandidates) + '곳'],
@@ -375,7 +377,8 @@
         ['평균 도달', number(coverage.mean_covered_time_min) !== null
           ? format(coverage.mean_covered_time_min, 1, '분')
           : number(coverage.mean_covered_network_distance_m) !== null
-            ? format(coverage.mean_covered_network_distance_m, 0, 'm') : '—']
+            ? format(coverage.mean_covered_network_distance_m, 0, 'm') : '—'],
+        ...(runId?[['재현 ID',runId.slice(0,16)]]:[])
       ])
       + '<figure class="map-figure"><div class="map-frame">' + mapMarkup(payload.mapSvg)
       + '</div><figcaption class="fine">그림 1. ' + escape([area, mapScope, mapCondition + ' 분석도와 선정 위치']
@@ -407,12 +410,18 @@
     ].filter(Boolean);
     const comparisonAvailable = list(comparison?.cross_comparison?.rows).length > 0
       || list(comparison?.fixed_site_comparison?.rows).length > 0;
+    const outage = comparison?.cross_comparison?.outage;
+    const event = outage?.portfolios?.find(portfolio=>portfolio.roles.includes('robust'))?.worst_event;
+    const outageNote = event ? '<p class="fine note"><b>거점 운영 중단 검토</b> · '
+      + escape(conditions[event.condition]+'에 '+shortId(event.candidate_id)+'번 중단 시 '
+        + format(event.retained_covered_sample_points,0,'곳')+' 도달 · 가중 도달률 '
+        + percent(event.retained_weighted_coverage_pct,2))+'</p>' : '';
     const audit = header(3, '조건 비교와 자료', '기후조건별 결과 확인',
       area + (comparisonAvailable ? '' : ' · 현재 선정 결과'))
       + (test || '<p class="lede">' + escape(condition + ' 결과 · 도달 표본 ' + reach
         + ' · 도달률 ' + percent(coverage.sample_coverage_pct)) + '</p>')
       + (!comparisonAvailable ? '<p class="fine note">다른 선정 조합과의 교차 비교 자료 미확보</p>' : '')
-      + sensitivityTable(comparison)
+      + outageNote + sensitivityTable(comparison)
       + (climate.length ? '<section class="block"><h3>시나리오 적용 조건</h3>' + specs(climate) + '</section>' : '')
       + sources;
 

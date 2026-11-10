@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.9.1",
+    version="4.0.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -275,6 +275,8 @@ def optimize_cached(serialized: str) -> dict:
               and request.get('mobility', 'standard') == 'standard'
               and request.get('transit_mode', 'rail') == 'rail')
     result = ai.optimize(request) if legacy else planning().optimize(gis, ai, request)
+    from analysis_snapshot import analysis_snapshot
+    result["analysis_snapshot"] = analysis_snapshot(gis, request, result, app.version)
     return clean_json(result)
 
 
@@ -428,6 +430,7 @@ def export_geojson(request: OptimizeRequest):
         "sources": result.get('sources', areas().engines(request.area_id)[0].bootstrap().get("sources", [])),
         "coverage_metrics": result.get('coverage_metrics'),
         "station_buffer_preference": result.get('station_buffer_preference'),
+        "analysis_snapshot": result.get("analysis_snapshot"),
         "assumptions": result.get('assumptions', []),
         "data_quality": result.get('data_quality', {}),
     }

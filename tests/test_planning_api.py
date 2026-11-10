@@ -106,6 +106,19 @@ class PlanningAPIContractTests(unittest.TestCase):
             self.assertAlmostEqual(row['mean_weighted_coverage_pct'], sum(values) / 3)
             self.assertAlmostEqual(row['worst_weighted_coverage_pct'], min(values))
         self.assertEqual(cross['rows'][1]['scenarios']['heat']['covered_sample_points'], 9)
+        outage = cross['outage']
+        self.assertEqual(outage['total_sample_points'], 24)
+        self.assertEqual(len(outage['portfolios']), 1)
+        audit = outage['portfolios'][0]
+        self.assertEqual(audit['roles'], ['robust'])
+        self.assertEqual(audit['selected_ids'], robust['selected_ids'])
+        self.assertEqual(len(audit['events']), 9)
+        for event in audit['events']:
+            baseline = robust['scenarios'][event['condition']]
+            self.assertEqual(event['baseline_covered_sample_points'], baseline['covered_sample_points'])
+            self.assertAlmostEqual(event['baseline_weighted_coverage_pct'], baseline['weighted_coverage_pct'])
+            self.assertAlmostEqual(event['retained_weighted_coverage_pct'] + event['weighted_coverage_loss_pp'],
+                                   baseline['weighted_coverage_pct'])
 
     def test_robust_selection_stays_fixed_and_paths_follow_display_condition(self):
         for condition, count in (('normal', 10), ('heat', 8), ('ice', 7)):
@@ -276,6 +289,45 @@ class RobustSearchTests(unittest.TestCase):
         self.assertEqual(fixed['tied_best_count'], 1)
         self.assertEqual(fixed['selection_evidence']['decision'], 'worst_weighted_coverage_pct')
         self.assertTrue(fixed['selection_audit']['matches'])
+
+    def test_outage_counts_only_origins_exclusive_to_the_closed_hub(self):
+        context = self.context(['a', 'b', 'c'], [1, 2, 3, 4])
+        context['demands'] = [{'id': key} for key in ('s1', 's2', 's3', 's4')]
+        normal = np.array([[5, 6, np.inf], [5, np.inf, np.inf], [np.inf, 5, np.inf], [np.inf, np.inf, 5]])
+        ice = np.array([[5, np.inf, np.inf], [5, 6, np.inf], [np.inf, 5, np.inf], [np.inf, np.inf, 5]])
+        matrices = {'normal': normal, 'heat': normal, 'ice': ice}
+        rows = [{'id': 'reference', 'selected_ids': ['a', 'c']}, {'id': 'robust', 'selected_ids': ['a', 'b']}]
+        current, robust = PlanningService._outage_audit(context, matrices, 6, rows, 'reference')['portfolios']
+        self.assertEqual(current['roles'], ['current'])
+        self.assertEqual(robust['roles'], ['robust'])
+        self.assertEqual(len(robust['events']), 6)
+        closure = next(event for event in robust['events'] if event['candidate_id'] == 'a' and event['condition'] == 'normal')
+        self.assertEqual(closure['lost_origin_ids'], ['s2'])
+        self.assertEqual(closure['baseline_covered_sample_points'], 3)
+        self.assertEqual(closure['retained_covered_sample_points'], 2)
+        self.assertEqual(closure['baseline_weighted_coverage_pct'], 60)
+        self.assertEqual(closure['retained_weighted_coverage_pct'], 40)
+        self.assertEqual(closure['weighted_coverage_loss_pp'], 20)
+        self.assertEqual(robust['worst_event']['candidate_id'], 'b')
+
+        rows[0]['selected_ids'] = ['b', 'a']
+        deduped = PlanningService._outage_audit(context, matrices, 6, rows, 'reference')['portfolios']
+        self.assertEqual(len(deduped), 1)
+        self.assertEqual(deduped[0]['roles'], ['current', 'robust'])
+
+    def test_single_hub_outage_retains_no_coverage(self):
+        context = self.context(['a'], [2, 1])
+        context['demands'] = [{'id': 's1'}, {'id': 's2'}]
+        times = {s: np.array([[5], [np.inf]]) for s in ('normal', 'heat', 'ice')}
+        rows = [{'id': 'robust', 'selected_ids': ['a']}]
+        portfolio, = PlanningService._outage_audit(context, times, 10, rows, 'robust')['portfolios']
+        self.assertEqual(portfolio['roles'], ['current', 'robust'])
+        self.assertEqual(len(portfolio['events']), 3)
+        for closure in portfolio['events']:
+            self.assertEqual(closure['lost_origin_ids'], ['s1'])
+            self.assertEqual(closure['retained_covered_sample_points'], 0)
+            self.assertEqual(closure['retained_weighted_coverage_pct'], 0)
+            self.assertAlmostEqual(closure['weighted_coverage_loss_pp'], 200 / 3)
 
 
 if __name__ == '__main__':

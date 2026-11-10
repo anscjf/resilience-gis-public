@@ -29,6 +29,7 @@ KEYS = ('demand', 'access_gap', 'slope', 'price', 'vehicle')
 NAMES = {'normal': '평상시', 'heat': '폭염 속도 조건', 'ice': '결빙 경로 조건'}
 SEARCH_AUDIT_KEYS = ('algorithm', 'verified', 'combinations_total', 'combinations_checked')
 ROBUST_FORMULA = '동일 거점 조합의 세 기후조건별 가중 표본 도달률 중 최솟값을 최대화'
+MAX_OUTAGE_ORIGIN_IDS = 64
 
 
 def _features(value):
@@ -262,6 +263,63 @@ class PlanningService:
         for column in combinations.T[1:]:
             np.logical_or(covered, reach[column], out=covered)
         return covered
+
+    @staticmethod
+    def _outage_audit(context, time_matrices, threshold, rows, reference_row_id):
+        """Evaluate the original sets after one hub closes, with all other inputs fixed."""
+        cross_rows = {row['id']: row for row in rows}
+        portfolios = {}
+        for role, row_id in (('current', reference_row_id), ('robust', 'robust')):
+            if row_id is None:
+                continue
+            selected_ids = cross_rows[row_id]['selected_ids']
+            portfolio = portfolios.setdefault(frozenset(selected_ids), {
+                'row_id': row_id, 'roles': [], 'selected_ids': selected_ids,
+            })
+            portfolio['roles'].append(role)
+
+        weights = context['demand_weights']
+        weight_total = float(weights.sum())
+        origin_ids = [str(demand['id']) for demand in context['demands']]
+        candidate_index = {candidate['id']: i for i, candidate in enumerate(context['candidates'])}
+        for portfolio in portfolios.values():
+            selected_ids = portfolio['selected_ids']
+            columns = [candidate_index[site] for site in selected_ids]
+            events = []
+            for condition in NAMES:
+                reach = time_matrices[condition][:, columns] <= threshold
+                reachable_hubs = reach.sum(axis=1)
+                covered = reachable_hubs > 0
+                served_by_one = reachable_hubs == 1
+                baseline_count = int(covered.sum())
+                baseline_pct = 100 * float((weights * covered).sum()) / weight_total
+                for index, site in enumerate(selected_ids):
+                    lost = served_by_one & reach[:, index]
+                    lost_indices = np.flatnonzero(lost)
+                    retained_pct = 100 * float((weights * (covered & ~lost)).sum()) / weight_total
+                    events.append({
+                        'candidate_id': site, 'condition': condition,
+                        'baseline_covered_sample_points': baseline_count,
+                        'retained_covered_sample_points': baseline_count - len(lost_indices),
+                        'lost_sample_points': len(lost_indices),
+                        'baseline_weighted_coverage_pct': baseline_pct,
+                        'retained_weighted_coverage_pct': retained_pct,
+                        'weighted_coverage_loss_pp': 100 * float((weights * lost).sum()) / weight_total,
+                        'lost_origin_ids': ([origin_ids[i] for i in lost_indices]
+                                            if len(lost_indices) <= MAX_OUTAGE_ORIGIN_IDS else None),
+                    })
+            portfolio['events'] = events
+            portfolio['worst_event'] = min(events, key=lambda event: (
+                event['retained_weighted_coverage_pct'], event['retained_covered_sample_points'],
+                -event['weighted_coverage_loss_pp']))
+            portfolio['largest_loss_event'] = max(events, key=lambda event: (
+                event['weighted_coverage_loss_pp'], event['lost_sample_points'],
+                -event['retained_weighted_coverage_pct']))
+        return {
+            'model': 'single_selected_hub_unavailable', 'conditions': list(NAMES), 'threshold_min': threshold,
+            'total_sample_points': len(origin_ids), 'total_sample_weight': weight_total,
+            'portfolios': list(portfolios.values()),
+        }
 
     def _fixed_site_comparison(self, context, time_matrices, threshold, hub_count, benchmarks=()):
         candidate_ids = [candidate['id'] for candidate in context['candidates']]
@@ -721,6 +779,7 @@ class PlanningService:
                 'scenario_settings': {scenario['condition']: scenario['settings'] for scenario in scenarios},
                 'reference_row_id': reference_row_id, 'reference_matching_row_id': reference_matching_row_id,
                 'rows': rows,
+                'outage': self._outage_audit(context, time_matrices, threshold, rows, reference_row_id),
             }
             fixed['rows'] = [row_lookup[key] for key in ('normal_fixed', 'ice_fixed', 'robust')]
             # Preserve labels consumed by existing comparisons.

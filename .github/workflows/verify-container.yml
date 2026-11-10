@@ -100,6 +100,9 @@ jobs:
           assert result.get('validation', {}).get('verified') is True
           assert coverage.get('total_sample_points', 0) > 0
           assert 0 <= coverage['covered_sample_points'] <= coverage['total_sample_points']
+          snapshot = result['analysis_snapshot']
+          assert len(snapshot['run_id']) == len(snapshot['dataset_id']) == 64
+          assert snapshot['sample_count'] == coverage['total_sample_points']
           print(json.dumps({'selected_ids': selected,
                             'objective_score': result['objective_score'],
                             'sample_coverage_pct': coverage.get('sample_coverage_pct')}))
@@ -134,6 +137,9 @@ jobs:
           assert [row['id'] for row in cross['rows']] == ['normal', 'heat', 'ice', 'robust']
           assert all(row['selection_audit']['matches'] for row in cross['rows'])
           assert fixed['selection_evidence']['swaps_checked'] == 75
+          outage = cross['outage']['portfolios'][0]
+          assert outage['roles'] == ['robust'] and len(outage['events']) == 9
+          assert outage['worst_event']['retained_covered_sample_points'] == 4
           print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
           PY
 

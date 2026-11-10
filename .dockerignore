@@ -17,6 +17,7 @@
 !climate_accessibility.py
 !urban_support_data.py
 !planning_service.py
+!analysis_snapshot.py
 !data/
 !data/**
 !static/

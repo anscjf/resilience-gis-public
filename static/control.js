@@ -43,7 +43,7 @@ function pointOfFeature(f){const p=f.properties||{};if(num(p.label_lon)!==null&&
 
 function message(text,error=true){clearTimeout(S.messageTimer);$('message').textContent=text;$('message').classList.toggle('error',error);$('message').hidden=false;S.messageTimer=setTimeout(()=>$('message').hidden=true,error?6000:2200);}
 
-async function request(url,options={}){const response=await fetch(url,options);let data;try{data=await response.json();}catch{throw new Error(`HTTP ${response.status}`);}if(!response.ok){const detail=data?.detail||data?.error;throw new Error(typeof detail==='string'?detail:`HTTP ${response.status}`);}return data;}
+async function request(url,options={}){const response=await fetch(url,options);let data;try{data=await response.json();}catch{throw new Error(`HTTP ${response.status}`);}if(!response.ok){const detail=data?.detail||data?.error;const error=new Error(typeof detail==='string'?detail:`HTTP ${response.status}`);error.status=response.status;throw error;}return data;}
 
 function post(url,body,signal){return request(url,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body),signal});}
 
@@ -440,11 +440,11 @@ function legendMarkup(){
  const labels=thematicLabels();
  let html='';
  if(both){
-  const colors=[2,1,0].flatMap(y=>[0,1,2].map(x=>'<i'+(y===2&&x===0?' class="priority-cell"':'')+' style="background:'+BIVARIATE[y][x]+'"></i>')).join('');
+  const colors=S.inspection?.cells||[2,1,0].flatMap(y=>[0,1,2].map(x=>'<i'+(y===2&&x===0?' class="priority-cell"':'')+' style="background:'+BIVARIATE[y][x]+'"></i>')).join('');
   const noMatch=features(S.thematicGeometry).some(priorityArea)?'':'<small>현재 지도 범위에 해당 구역 없음</small>';
   const calculation=priorityCalculationCaption();
   html='<div class="legend-bivariate"><strong>↑ 세로 · '+labels.social+' 상대지표</strong><div class="matrix-body"><div class="matrix-y"><span>높음</span><span>중간</span><span>낮음</span></div><div class="matrix-grid">'+colors+'</div></div><div class="matrix-x"><span>낮음</span><span>중간</span><span>높음</span></div><b>가로 · 주택가격 →</b></div>'+
-   '<div class="legend-priority"><b>우선 검토</b><span>'+priorityCaption(labels)+'</span>'+noMatch+(calculation?'<small>'+esc(calculation)+'</small>':'')+'</div>';
+   (S.inspection?.summary||'')+'<div class="legend-priority"><b>우선 검토</b><span>'+priorityCaption(labels)+'</span>'+noMatch+(calculation?'<small>'+esc(calculation)+'</small>':'')+'</div>';
  }else if(social){
   html='<div class="single-axis"><strong>'+labels.social+' 상대지표</strong><div class="single-colors"><i style="background:#e4dced"></i><i style="background:#b69bd0"></i><i style="background:#7b5b9d"></i></div><div class="single-labels"><span>낮음</span><span>중간</span><span>높음</span></div></div>';
  }
@@ -481,6 +481,16 @@ function terrainCoverageMarkup(){
 }
 function renderLegend(){
  const legend=$('map-legend');
+ const priorFilter=S.inspection?.activeKey;
+ const focused=legend.contains(document.activeElement)?document.activeElement.dataset.mapClass:null;
+ const scrollTop=legend.scrollTop;
+ const labels=thematicLabels();
+ S.inspection=window.MapInspection?.render({
+  enabled:!!S.data&&S.analysisMode&&thematicVisibility().both,
+  scope:[S.areaId,S.mapScope,activeOverview()?.scope].join('|'),geometry:S.thematicGeometry,palette:BIVARIATE,
+  socialLabel:labels.social,priceLabel:'주택가격',legacyDongjak:S.areaId==='dongjak',
+  candidates:S.candidates,selectedIds:S.selected,coverage:S.result?.analysis_layers?.origins||S.result?.coverage,
+ });
  const caption=scopeCaption(),sampling=samplingDescription();
  const scope=caption?`<div class="map-scope-caption">${esc(caption)}</div>`:'';
  const samplingKey=sampling?`<button type="button" class="sampling-key" data-fit-sampling title="표본 범위에 맞춰 지도 확대">
@@ -491,12 +501,16 @@ function renderLegend(){
  const context=station?`<div class="legend-coverage-note">${esc(station)}</div>`:'';
  legend.innerHTML=S.data?scope+samplingKey+legendMarkup()+terrainCoverageMarkup()+context+siteAddressMarkup()+regionalLegendMarkup()+supportLegendMarkup():'';
  legend.hidden=!S.data;
+ legend.scrollTop=scrollTop;
+ if(focused!=null)[...legend.querySelectorAll('[data-map-class]')].find(button=>button.dataset.mapClass===focused)?.focus({preventScroll:true});
+ window.MapInspection?.apply(S.layers.analysis,analysisStyle);
+ if(priorFilter!==S.inspection?.activeKey)renderCandidates();
 }
 
 function coveredCount(c){const value=metric(c,'covered_sample_points','covered_sample_count','covered_samples');return Array.isArray(value)?value.length:num(value);}
 function sortValue(c,key){if(key==='rank')return num(get(c,'single_rank','rank'));if(key==='selected')return S.selected.includes(idOf(c))?1:0;if(key==='name')return candidateName(c);if(key==='slope')return num(metric(c,'slope_deg'));if(key==='station')return num(metric(c,'station_distance_m'));if(key==='older')return candidateObservation(c,'older_rate_pct','elderly_pct').value;if(key==='disabled')return candidateObservation(c,'registered_disability_rate_pct','disabled_pct','disability_pct').value;if(key==='price')return candidateObservation(c,'price_per_m2_manwon','price_per_m2').value;if(key==='covered')return coveredCount(c);if(key==='minutes')return num(metric(c,'mean_covered_time_min'));return score(c);}
 
-function renderCandidates(){let rows=S.candidates.filter(c=>!S.query||[candidateName(c),c.adm_name,c.legal_name,idOf(c)].join(' ').toLocaleLowerCase().includes(S.query));const {key,direction}=S.sort;rows.sort((a,b)=>{const av=sortValue(a,key),bv=sortValue(b,key);if(av===null&&bv===null)return idOf(a).localeCompare(idOf(b));if(av===null)return 1;if(bv===null)return -1;return (typeof av==='string'?av.localeCompare(bv,'ko'):av-bv)*direction;});$('candidate-rows').innerHTML=rows.map(c=>{const id=idOf(c),index=S.selected.indexOf(id);return `<tr data-id="${esc(id)}" class="${index>=0?'selected ':''}${S.focus===id?'focused':''}"><td>${fmt(get(c,'single_rank','rank'))}</td><td>${index>=0?(S.result?.robust?selectedLabel(id,index):'H'+(index+1)):'—'}</td><td class="name-cell" title="공실 미확인·유휴공간 조사 후보지">${esc(candidateName(c))}</td><td>${fmt(metric(c,'slope_deg'),1)}</td><td>${fmt(metric(c,'station_distance_m'))}</td>${observedCell(c,'older_rate_pct','elderly_pct',1)}${observedCell(c,'registered_disability_rate_pct','disabled_pct',1)}${observedCell(c,'price_per_m2_manwon','price_per_m2',0)}<td>${fmt(coveredCount(c))}</td><td class="minute-cell">${fmt(metric(c,'mean_covered_time_min'),1)}</td><td>${fmt(score(c),1)}</td></tr>`;}).join('');$('candidate-rows').querySelectorAll('tr').forEach(row=>row.addEventListener('click',()=>focusCandidate(row.dataset.id,true)));$('result-count').hidden=!S.candidates.length;$('result-count').textContent=` ${S.candidates.length}`;}
+function renderCandidates(){const matched=S.inspection?.matchingIds;let rows=S.candidates.filter(c=>(!matched||matched.has(idOf(c)))&&(!S.query||[candidateName(c),c.adm_name,c.legal_name,idOf(c)].join(' ').toLocaleLowerCase().includes(S.query)));const {key,direction}=S.sort;rows.sort((a,b)=>{const av=sortValue(a,key),bv=sortValue(b,key);if(av===null&&bv===null)return idOf(a).localeCompare(idOf(b));if(av===null)return 1;if(bv===null)return -1;return (typeof av==='string'?av.localeCompare(bv,'ko'):av-bv)*direction;});$('candidate-rows').innerHTML=rows.map(c=>{const id=idOf(c),index=S.selected.indexOf(id);return `<tr data-id="${esc(id)}" class="${index>=0?'selected ':''}${S.focus===id?'focused':''}"><td>${fmt(get(c,'single_rank','rank'))}</td><td>${index>=0?(S.result?.robust?selectedLabel(id,index):'H'+(index+1)):'—'}</td><td class="name-cell" title="공실 미확인·유휴공간 조사 후보지">${esc(candidateName(c))}</td><td>${fmt(metric(c,'slope_deg'),1)}</td><td>${fmt(metric(c,'station_distance_m'))}</td>${observedCell(c,'older_rate_pct','elderly_pct',1)}${observedCell(c,'registered_disability_rate_pct','disabled_pct',1)}${observedCell(c,'price_per_m2_manwon','price_per_m2',0)}<td>${fmt(coveredCount(c))}</td><td class="minute-cell">${fmt(metric(c,'mean_covered_time_min'),1)}</td><td>${fmt(score(c),1)}</td></tr>`;}).join('');$('candidate-rows').querySelectorAll('tr').forEach(row=>row.addEventListener('click',()=>focusCandidate(row.dataset.id,true)));$('result-count').hidden=!S.candidates.length;$('result-count').textContent=matched?' '+rows.length+'/'+S.candidates.length:' '+S.candidates.length;}
 
 function sourceYear(key){const regex={roads:/도로|OSM|OpenStreetMap/i,buildings:/건물|OSM|OpenStreetMap/i,stations:/역|OSM|OpenStreetMap/i,terrain:/표고|경사|DEM|terrain/i,social:/고령|장애|사회|KOSIS/i,prices:/실거래|가격/i,administrative_boundary:/경계|행정/i}[key];const source=(S.data?.sources||[]).find(s=>regex?.test([s.name,s.publisher,s.detail].join(' ')));return source?.year||source?.retrieved?.slice(0,4)||'—';}
 
@@ -702,9 +716,13 @@ function openAnalysisReport(){
  };
  const mapSnapshot=mapSVG();
  const snapshot=S.result;
- void verifyConditions({showPanel:false}).then(verification=>{
+ const data=S.data;
+ const mapReady=S.analysisMode&&S.mapScope==='district'&&S.overviewLoading
+  ?S.overviewRequest.then(()=>S.data===data&&S.result===snapshot&&S.analysisMode&&S.mapScope==='district'?mapSVG():mapSnapshot)
+  :Promise.resolve(mapSnapshot);
+ void Promise.all([verifyConditions({showPanel:false}),mapReady]).then(([verification,svg])=>{
   if(preview.closed)return;
-  return window.AnalysisReport.open({...payload,mapSvg:mapSnapshot,comparison:verification?.result,
+  return window.AnalysisReport.open({...payload,mapSvg:svg,comparison:verification?.result,
    comparisonSettings:verification?.payload,comparisonCollection:verification?.collection,
    verificationError:S.result===snapshot?S.verificationError:null},preview);
  }).catch(error=>{if(!preview.closed)preview.document.body.textContent='보고서를 준비할 수 없습니다. '+error.message;});
@@ -967,6 +985,68 @@ function captureDemandWeights(){
  const fields=Object.fromEntries(DEMAND_METRICS.map(metric=>[metric+'_demand_weight',Number($('demand-'+metric).value)/100]));
  return {...fields,priority_demand_multiplier:Number($('demand-priority').value)};
 }
+
+const RECORD_CONTROLS={
+ hub_count:'hub-count',radius_m:'walk-radius',selection_strategy:'selection-strategy',
+ travel_mode:'travel-mode',threshold_min:'threshold-min',condition:'condition',mobility:'mobility',
+ heat_speed_factor:'heat-speed-factor',ice_restriction:'ice-restriction',
+ ice_slope_threshold_deg:'ice-slope-threshold',wheelchair_max_slope_deg:'wheelchair-max-slope',
+ transit_mode:'transit-mode',algorithm:'algorithm',priority_demand_multiplier:'demand-priority',
+};
+
+function parseAnalysisRecord(text){
+ const file=JSON.parse(text),saved=file?.settings,area=file?.area_id;
+ if(!saved||! /^(dongjak|area_[0-9a-f]{12})$/.test(area||'')||saved.area_id!==area||
+    (file.record_format!==undefined&&(file.record_format!=='resilience-gis-analysis'||file.record_version!==1))){
+  throw new Error('이 도구에서 저장한 분석 기록을 선택하세요.');
+ }
+ const settings={area_id:area,seed:42,population:60,generations:60};
+ for(const [key,id] of Object.entries(RECORD_CONTROLS)){
+  const value=saved[key],input=$(id);
+  const valid=key==='hub_count'?Number.isInteger(value)&&value>=1&&value<=MAX_HUB_COUNT
+   :input.tagName==='SELECT'?[...input.options].some(option=>option.value===value)
+   :key==='wheelchair_max_slope_deg'&&value===null||Number.isFinite(value)&&value>=Number(input.min)&&value<=Number(input.max);
+  if(!valid)throw new Error('기록의 입력값을 확인하세요. '+id);
+  settings[key]=value;
+ }
+ for(const key of DEMAND_WEIGHT_KEYS){
+  if(!Number.isFinite(saved[key])||saved[key]<0||saved[key]>1)throw new Error('기록의 수요 세부 비중을 확인하세요.');
+  settings[key]=saved[key];
+ }
+ if(typeof saved.prefer_outside_station_500m!=='boolean')throw new Error('기록의 철도역 우선 조건을 확인하세요.');
+ settings.prefer_outside_station_500m=saved.prefer_outside_station_500m;
+ settings.weights=Object.fromEntries(CRITERIA.map(key=>[key,saved.weights?.[key]]));
+ const weights=Object.values(settings.weights);
+ if(weights.some(value=>!Number.isFinite(value)||value<0||value>1)||!weights.some(value=>value>0))throw new Error('기록의 평가 비중을 확인하세요.');
+ const collection=file.collection_request;
+ const canCollect=collection&&Number.isFinite(collection.lat)&&collection.lat>=32.5&&collection.lat<=39&&
+  Number.isFinite(collection.lon)&&collection.lon>=124&&collection.lon<=132.1&&
+  Number.isFinite(collection.radius_m)&&collection.radius_m>=500&&collection.radius_m<=2000;
+ return {settings,collection:canCollect?{lat:collection.lat,lon:collection.lon,radius_m:collection.radius_m}:null,
+  snapshot:file.analysis_snapshot||file.result?.analysis_snapshot};
+}
+
+function applyRecordedConditions(settings){
+ if(settings.hub_count>S.candidates.length)throw new Error('현재 자료에 기록의 거점 수만큼 후보가 없습니다.');
+ for(const [key,id] of Object.entries(RECORD_CONTROLS))$(id).value=settings[key]??'';
+ CRITERIA.forEach(key=>{$('weight-'+key).value=100*settings.weights[key];});
+ DEMAND_METRICS.forEach(key=>{$('demand-'+key).value=100*settings[key+'_demand_weight'];});
+ $('prefer-outside-station').checked=settings.prefer_outside_station_500m;
+ updateClimateControls();
+ $('algorithm').value=settings.algorithm;
+}
+
+async function readAnalysisRecord(input){
+ const file=input.files?.[0];
+ input.value='';
+ if(!file||S.busy)return;
+ try{
+  if(file.size>20*1024*1024)throw new Error('20MB 이하의 분석 기록을 선택하세요.');
+  const record=parseAnalysisRecord(await file.text());
+  if(!S.busy)await loadCached(record.settings.area_id,{record});
+ }catch(error){message(error instanceof SyntaxError?'JSON 분석 기록을 읽을 수 없습니다.':error.message);}
+}
+
 function captureConditions(){return {hub_count:Number($('hub-count').value),radius_m:Number($('walk-radius').value),weights:Object.fromEntries(CRITERIA.map(k=>[k,Math.max(0,Number($('weight-'+k).value)||0)])),algorithm:$('algorithm').value,seed:42,population:60,generations:60,selection_strategy:$('selection-strategy').value,travel_mode:$('travel-mode').value,threshold_min:Number($('threshold-min').value),condition:$('condition').value,mobility:$('mobility').value,heat_speed_factor:Number($('heat-speed-factor').value),ice_restriction:$('ice-restriction').value,ice_slope_threshold_deg:Number($('ice-slope-threshold').value),wheelchair_max_slope_deg:num($('wheelchair-max-slope').value),transit_mode:$('transit-mode').value,prefer_outside_station_500m:$('prefer-outside-station').checked,...captureDemandWeights()};}
 function payloadFrom(conditions,areaId=S.areaId){
  const payload=clone(conditions),enabled=criteriaEnabled();
@@ -1055,6 +1135,10 @@ function refreshState(){
  $('load-status').textContent=S.busy?'계산중':S.pendingDirty?'변경됨':S.result?'완료':'준비';$('result-state').textContent=S.pendingDirty?'변경됨':S.result?.robust?'강건 고정 · '+CONDITION_NAMES[S.resultRequest.condition]:'';
  $('collection-status').textContent=S.collectionDirty&&S.data?'영역 변경':S.data?fmt(S.candidates.length)+' 후보':'';
  $('report-case').disabled=S.busy;
+ $('open-record').disabled=S.busy;
+ $('record-status').hidden=S.pendingDirty||!S.recordValidation||
+  S.recordValidation.runId!==S.result?.analysis_snapshot?.run_id;
+ $('record-status').textContent=S.recordValidation?.label||'';
  updateSearchLabel();
  ['open-comparison','open-fixed'].forEach(id=>{$(id).disabled=S.busy||!S.data||S.collectionDirty;});
  $('open-evidence').disabled=!S.result;
@@ -1177,8 +1261,16 @@ function init(){
  on('open-evidence','click',()=>showResults(true,'evidence'));
  on('open-fixed','click',openFixedAnalysis);
  on('report-case','click',loadReportCase);
+ on('open-record','click',()=>$('record-file').click());
+ on('record-file','change',event=>readAnalysisRecord(event.target));
  on('fixed-comparison-tables','click',event=>{if(event.target.closest('#fixed-comparison-csv'))saveFixedComparison();});
  on('map-legend','click',event=>{
+  const classButton=event.target.closest('[data-map-class]');
+  if(classButton&&window.MapInspection?.select(classButton.dataset.mapClass)){
+   renderLegend();renderCandidates();
+   if(S.inspection?.activeKey)showResults(true,'candidates');
+   return;
+  }
   if(event.target.closest('[data-fit-sampling]'))fitAnalysis(S.layers.analysisBoundary?.getBounds());
   const site=event.target.closest('[data-site-focus]');
   if(site)focusCandidate(site.dataset.siteFocus,true);
@@ -1206,7 +1298,7 @@ function endBusy(epoch){if(epoch!==S.epoch)return;S.busy=false;clearInterval(S.c
 function beginRequest(kind='analysis'){const epoch=++S.epoch;S.controller?.abort();S.controller=new AbortController();startBusy(kind);return {epoch,signal:S.controller.signal};}
 function adoptData(loaded,target,{cached=false}={}){
  S.overviewController?.abort();
- Object.assign(S,{overview:null,overviewLoading:false,overviewRequest:null,overviewUnavailable:false,mapScope:'district',verification:null,verificationError:''});
+ Object.assign(S,{overview:null,overviewLoading:false,overviewRequest:null,overviewUnavailable:false,mapScope:'district',verification:null,verificationError:'',recordValidation:null});
  window.SiteEvidence?.clearPreview();
  const data=loaded.bootstrap||loaded.data?.bootstrap||loaded.data||loaded;S.areaId=loaded.area_id||data.area_id;S.data=data;S.cache=cached;S.dataName=data.area_name||data.region_name||target?.region_name||loaded.region?.name||S.areaId;S.collectionRequest=clone({...target,area_id:S.areaId});S.availability=normalizeAvailability(loaded.availability||data.availability||{},data);S.candidates=(data.candidates||data.hubs||[]).map(c=>({...c}));S.result=null;S.resultRequest=null;S.resultCollection=null;S.selected=[];S.focus=null;S.criterionAvailability={};S.support=null;S.supportStatus='idle';S.comparison=null;S.comparisonRequest=null;S.comparisonCollection=null;S.initialView=false;S.viewLayers={};S.map.closePopup();configureHubCount();
  $('area-label').textContent=S.areaId==='dongjak'?'동작구':S.dataName;$('region-extent').textContent=samplingDescription()?.detail||'표본 범위 미확보';CRITERIA.forEach(k=>$('effective-'+k).textContent='—');drawData();configureCriteria();renderAvailability();renderCandidates();renderComparison();void loadSupport(S.areaId,S.epoch,S.controller?.signal);
@@ -1217,15 +1309,35 @@ async function analyze(){
  catch(error){if(epoch!==S.epoch||error.name==='AbortError')return;message(error.message);}
  finally{endBusy(epoch);}
 }
-async function loadCached(areaId='dongjak'){
+async function loadCached(areaId='dongjak',{record}={}){
  const aliases={seocho:'area_01df0be2f4a3',busan:'area_4c43b50925db',chuncheon:'area_766294b41fbc',daejeon:'area_9c21b603a533'};areaId=aliases[areaId]||areaId;const conditions=captureConditions(),centerRevision=S.centerRevision,{epoch,signal}=beginRequest();setPickMode(false);S.searchController?.abort();++S.searchEpoch;$('search-results').hidden=true;
  try{
-  const loaded=await request('/api/areas/'+encodeURIComponent(areaId),{signal});if(epoch!==S.epoch)return;
+  let loaded;
+  try{loaded=await request('/api/areas/'+encodeURIComponent(areaId),{signal});}
+  catch(error){
+   if(error.status!==404||!record?.collection)throw error;
+   loaded=await waitJob(await post('/api/areas/load',record.collection,signal),epoch,signal);
+  }
+  if(epoch!==S.epoch)return;
   const data=loaded.bootstrap||loaded,center=data.project?.center||data.center||data.projectcenter,bounds=data.project?.bounds||data.bounds;
   const loadedCenter=Array.isArray(center)?{lat:Number(center[0]),lon:Number(center[1])}:bounds?{lat:(bounds[0][0]+bounds[1][0])/2,lon:(bounds[0][1]+bounds[1][1])/2}:null;
   const loadedName=areaId==='dongjak'?'동작구':data.area_name||data.region_name||loaded.region?.name||'';if(!loadedCenter)throw new Error('좌표 없음');
   if(centerRevision===S.centerRevision){S.center=loadedCenter;S.centerName=loadedName;$('saved-area').value=[...$('saved-area').options].some(o=>o.value===areaId)?areaId:'custom';$('area-radius').value='loaded';$('region-search').value=S.centerName;$('center-coordinates').textContent=S.center.lon.toFixed(6)+', '+S.center.lat.toFixed(6);S.centerMarker?.remove();S.centerMarker=null;S.areaCircle?.remove();S.areaCircle=null;}
-  const target={...loadedCenter,radius_m:num(data.radius_m)??(areaId==='dongjak'?null:1200),region_name:loadedName};adoptData(loaded,target,{cached:true});await optimizeArea(epoch,signal,conditions);if(epoch!==S.epoch)return;enterAnalysisMode();
+  const target={...loadedCenter,radius_m:num(data.radius_m)??(areaId==='dongjak'?null:1200),region_name:loadedName};
+  adoptData(loaded,target,{cached:true});
+  if(record)applyRecordedConditions(record.settings);
+  await optimizeArea(epoch,signal,record?.settings||conditions,{replay:!!record});
+  if(epoch!==S.epoch)return;
+  if(record){
+   const saved=record.snapshot,current=S.result.analysis_snapshot;
+   const label=!saved?.run_id?'기록 조건으로 다시 계산했습니다.'
+    :saved.run_id===current?.run_id?'기록과 재현 ID가 일치합니다.'
+    :saved.dataset_id!==current?.dataset_id?'현재 자료로 다시 계산했습니다. 자료 버전이 다릅니다.'
+    :saved.model_version!==current?.model_version?'현재 모델로 다시 계산했습니다. 모델 버전이 다릅니다.'
+    :'현재 조건으로 다시 계산했습니다. 재현 ID가 다릅니다.';
+   S.recordValidation={runId:current?.run_id,label};
+  }
+  enterAnalysisMode();
  }catch(error){if(epoch===S.epoch&&error.name!=='AbortError')message(error.message);}
  finally{endBusy(epoch);}
 }
@@ -1259,8 +1371,11 @@ function configureCriteria(){
  const price=S.result?.price_weight_basis?.source_granularity;
  document.querySelector('label[for="weight-price"]').textContent=price==='legal_dong'?'법정동 가격':price==='county'?'시군구 가격':'주택가격';
 }
-async function optimizeArea(epoch,signal,conditions=captureConditions()){
- if(!S.candidates.length)throw new Error('후보 0개');const payload=payloadFrom({...conditions,hub_count:Math.min(conditions.hub_count,S.candidates.length)}),result=await post('/api/optimize',payload,signal);if(epoch!==S.epoch)return;S.map.closePopup();S.result=result;S.resultRequest=clone(payload);S.resultCollection=clone(S.collectionRequest);S.selected=(result.selected_ids||result.selected?.map(idOf)||[]).map(String);S.criterionAvailability=result.criterion_availability||{};const all=new Map(S.candidates.map(c=>[idOf(c),c]));(result.candidates||[]).forEach(c=>all.set(idOf(c),{...all.get(idOf(c)),...c}));(result.selected||[]).forEach(c=>all.set(idOf(c),{...all.get(idOf(c)),...c}));S.candidates=[...all.values()];configureCriteria();drawSelection();renderCandidates();renderAvailability();renderLegend();const coverage=result.coverage_metrics||{},pct=get(coverage,'sample_coverage_pct','coverage_pct');$('selection-totals').textContent=robustSummary(result,payload)||S.selected.length+'개 · '+fmt(result.objective_score,1)+'점'+(num(pct)!==null?' · '+fmt(pct,1)+'%':'')+(result.travel_mode==='time'?' · '+CONDITION_NAMES[payload.condition]+' '+fmt(payload.threshold_min)+'분'+(num(coverage.mean_covered_time_min)!==null?' · 평균 '+fmt(coverage.mean_covered_time_min,1)+'분':''):'');CRITERIA.forEach(k=>$('effective-'+k).textContent=result.robust?'—':fmt((result.effective_weights||result.weights||{})[k]*100));if(S.supportStatus!=='complete'&&S.supportEpoch!==epoch)void loadSupport(S.areaId,epoch,signal);refreshState();
+async function optimizeArea(epoch,signal,conditions=captureConditions(),{replay=false}={}){
+ if(!S.candidates.length)throw new Error('후보 0개');
+ const payload=replay?{...conditions,area_id:S.areaId}:payloadFrom({...conditions,hub_count:Math.min(conditions.hub_count,S.candidates.length)});
+ const result=await post('/api/optimize',payload,signal);
+ if(epoch!==S.epoch)return;S.map.closePopup();S.result=result;S.resultRequest=clone(payload);S.resultCollection=clone(S.collectionRequest);S.selected=(result.selected_ids||result.selected?.map(idOf)||[]).map(String);S.criterionAvailability=result.criterion_availability||{};const all=new Map(S.candidates.map(c=>[idOf(c),c]));(result.candidates||[]).forEach(c=>all.set(idOf(c),{...all.get(idOf(c)),...c}));(result.selected||[]).forEach(c=>all.set(idOf(c),{...all.get(idOf(c)),...c}));S.candidates=[...all.values()];configureCriteria();drawSelection();renderCandidates();renderAvailability();renderLegend();const coverage=result.coverage_metrics||{},pct=get(coverage,'sample_coverage_pct','coverage_pct');$('selection-totals').textContent=robustSummary(result,payload)||S.selected.length+'개 · '+fmt(result.objective_score,1)+'점'+(num(pct)!==null?' · '+fmt(pct,1)+'%':'')+(result.travel_mode==='time'?' · '+CONDITION_NAMES[payload.condition]+' '+fmt(payload.threshold_min)+'분'+(num(coverage.mean_covered_time_min)!==null?' · 평균 '+fmt(coverage.mean_covered_time_min,1)+'분':''):'');CRITERIA.forEach(k=>$('effective-'+k).textContent=result.robust?'—':fmt((result.effective_weights||result.weights||{})[k]*100));if(S.supportStatus!=='complete'&&S.supportEpoch!==epoch)void loadSupport(S.areaId,epoch,signal);refreshState();
 }
 async function pngFile(svg,name){const blob=new Blob([svg],{type:'image/svg+xml;charset=utf-8'}),url=URL.createObjectURL(blob);try{const image=new Image();await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(new Error('PNG 변환 오류'));image.src=url;});const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const context=canvas.getContext('2d');context.fillStyle='white';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(image,0,0);const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));if(!png)throw new Error('PNG 변환 오류');download(png,'image/png',name+'.png');}finally{URL.revokeObjectURL(url);}}
 async function exportFile(type){
@@ -1270,11 +1385,17 @@ async function exportFile(type){
  if(['svg','png'].includes(type)&&S.analysisMode&&S.mapScope==='district'&&S.overviewLoading)await S.overviewRequest;
  if(S.data!==data||!S.result)return;
  try{
+  const verification=currentVerification();
+  const record={
+   area_id:S.areaId,availability:S.availability,collection_request:clone(S.resultCollection),
+   settings:clone(S.resultRequest),analysis_snapshot:S.result.analysis_snapshot,sources:S.data.sources,
+   cross_verification:verification?{settings:verification.payload,result:verification.result}:null,
+  };
   if(type==='svg')download(mapSVG(),'image/svg+xml;charset=utf-8',name+'.svg');
   else if(type==='png')await pngFile(mapSVG(),name);
   else if(type==='csv'){const p=S.resultRequest||{},rows=[['id','name','selected','lon','lat','slope_deg','station_distance_m','older_pct','disabled_pct','price_manwon_m2','price_n_transactions','covered_sample_points','mean_covered_time_min','score','travel_mode','condition','threshold_min','station_straight_distance_m','station_500m_status'],...S.candidates.map(c=>[idOf(c),candidateName(c),S.selected.includes(idOf(c)),...(xy(c)||['','']),metric(c,'slope_deg'),metric(c,'station_distance_m'),metric(c,'older_rate_pct','elderly_pct'),metric(c,'registered_disability_rate_pct','disabled_pct'),metric(c,'price_per_m2_manwon'),metric(c,'price_n_transactions'),coveredCount(c),metric(c,'mean_covered_time_min'),score(c),p.travel_mode,p.condition,p.threshold_min,c.station_buffer_500m?.distance_m,c.station_buffer_500m?.status])];downloadCsv(rows,name);}
-  else if(type==='json')download(JSON.stringify({area_id:S.areaId,area:S.dataName,availability:S.availability,collection_request:clone(S.resultCollection),settings:clone(S.resultRequest),result:S.result,support_metadata:S.support?.metadata,comparison:S.comparison,comparison_settings:S.comparisonRequest,sources:S.data.sources},null,2),'application/json;charset=utf-8',name+'.json');
-  else{const all=[],addLayer=(layer,geo)=>features(geo).forEach(f=>all.push({...f,properties:{...f.properties,layer}}));Object.entries(S.data.layers||{}).forEach(([layer,geo])=>addLayer(layer,geo));Object.entries(S.result.analysis_layers||{}).forEach(([layer,geo])=>addLayer(layer,geo));addLayer('selected_connections',S.result.connections);S.candidates.forEach(c=>{const p=xy(c);if(p)all.push({type:'Feature',geometry:{type:'Point',coordinates:p},properties:{...c,layer:'candidates',selected:S.selected.includes(idOf(c))}});});download(JSON.stringify({...fc(all),area_id:S.areaId,availability:S.availability,collection_request:clone(S.resultCollection),settings:clone(S.resultRequest),method:S.result.method,robust:S.result.robust,coverage_metrics:S.result.coverage_metrics,sources:S.data.sources},null,2),'application/geo+json;charset=utf-8',name+'.geojson');}
+  else if(type==='json')download(JSON.stringify({...record,record_format:'resilience-gis-analysis',record_version:1,area:S.dataName,result:S.result,support_metadata:S.support?.metadata,comparison:S.comparison,comparison_settings:S.comparisonRequest},null,2),'application/json;charset=utf-8',name+'.json');
+  else{const all=[],addLayer=(layer,geo)=>features(geo).forEach(f=>all.push({...f,properties:{...f.properties,layer}}));Object.entries(S.data.layers||{}).forEach(([layer,geo])=>addLayer(layer,geo));Object.entries(S.result.analysis_layers||{}).forEach(([layer,geo])=>addLayer(layer,geo));addLayer('selected_connections',S.result.connections);S.candidates.forEach(c=>{const p=xy(c);if(p)all.push({type:'Feature',geometry:{type:'Point',coordinates:p},properties:{...c,layer:'candidates',selected:S.selected.includes(idOf(c))}});});download(JSON.stringify({...fc(all),...record,method:S.result.method,robust:S.result.robust,coverage_metrics:S.result.coverage_metrics},null,2),'application/geo+json;charset=utf-8',name+'.geojson');}
   message('저장',false);
  }
  catch(error){message(error.message);}

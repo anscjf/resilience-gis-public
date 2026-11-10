@@ -283,16 +283,18 @@
   function paint() {
     if (!root || !context) return;
     const {result, request} = context;
-    const nav = [['selection', '선정 근거'], ['cross', '기후 교차검증']].map(([key, label]) =>
+    const nav = [['selection', '선정 근거'], ['cross', '기후 교차검증'], ['outage', '운영 중단']].map(([key, label]) =>
       `<button type="button" data-evidence-view="${key}" aria-pressed="${view === key}">${label}</button>`).join('');
     const report = context.openReport && result
       ? `<button type="button" class="evidence-action" data-evidence-report${context.busy || context.resultStale ? ' disabled' : ''}>PDF 보고서</button>`
       : '';
     const main = !result ? '<p class="evidence-empty">분석을 실행하면 선정 근거를 볼 수 있습니다.</p>'
-      : view === 'cross' ? crossMarkup()
+      : view === 'cross' ? crossMarkup() : view === 'outage' ? outageMarkup()
         : resultStats(result, request || {}) + '<div class="evidence-detail-grid">' + sitesMarkup(result) + scoreMarkup(result) + '</div>';
+    const runId=result?.analysis_snapshot?.run_id;
+    const record=runId?`<div class="evidence-record" title="${escape(runId)}">재현 ID <code>${escape(runId.slice(0,16))}</code></div>`:'';
     const html = `<div class="evidence-content"><div class="evidence-nav"><div role="group" aria-label="선정 검증 보기">
-      ${nav}</div>${report}</div>${main}</div>`;
+      ${nav}</div>${report}</div>${main}${record}</div>`;
     if (renderedHtml === html) return;
     const focused = root.contains(document.activeElement) ? document.activeElement : null;
     const focusKey = focused && Object.keys(focused.dataset).find(key => key.startsWith('evidence'));
@@ -302,6 +304,36 @@
       [...root.querySelectorAll('button')].find(button => button.dataset[focusKey] === focused.dataset[focusKey])
         ?.focus({preventScroll: true});
     }
+  }
+
+  function outageMarkup(){
+    const audit=!context.comparisonStale&&context.comparison?.cross_comparison?.outage;
+    if(!audit?.portfolios?.length){
+      const action=`<button type="button" class="evidence-action" data-evidence-verify${context.busy||!context.canCompare?' disabled':''}>${context.busy?'계산 중':'중단 분석 실행'}</button>`;
+      return `<div class="evidence-cross-state"><p>${escape(context.verificationError||'선정 거점 한 곳씩이 운영을 멈출 때 나머지 거점의 도달 범위를 계산합니다.')}</p>${action}</div>`;
+    }
+    const climates=audit.conditions;
+    const header=climates.map(key=>`<th scope="col">${escape(conditions[key])}</th>`).join('');
+    const portfolios=audit.portfolios.map(portfolio=>{
+      const label=portfolio.roles.map(role=>role==='robust'?'연중 강건안':'현재 선정안').join(' · ');
+      const worst=portfolio.worst_event;
+      const summary=worst?`${conditions[worst.condition]}에 ${siteNumber(worst.candidate_id)}번 중단 · 최저 ${units(worst.retained_weighted_coverage_pct,'%',2)}`:'—';
+      const byEvent=new Map(portfolio.events.map(event=>[event.candidate_id+'|'+event.condition,event]));
+      const rows=portfolio.selected_ids.map(id=>{
+        const cells=climates.map(key=>{
+          const event=byEvent.get(id+'|'+key);
+          if(!event)return '<td>—</td>';
+          const lowest=worst?.condition===key&&worst?.candidate_id===id;
+          const counts=format(event.baseline_covered_sample_points)+' → '+format(event.retained_covered_sample_points)+'곳';
+          const change='가중 도달률 '+units(event.retained_weighted_coverage_pct,'%',1)+' · −'+units(event.weighted_coverage_loss_pp,'%p',1);
+          return `<td${lowest?' class="evidence-outage-low"':''}><strong>${escape(counts)}</strong><small>${escape(change)}</small></td>`;
+        }).join('');
+        return `<tr><th scope="row">${escape(siteNumber(id))}번</th>${cells}</tr>`;
+      }).join('');
+      return `<section class="evidence-outage"><div class="evidence-outage-head"><h4>${escape(label)}</h4><p>${escape(summary)}</p></div>
+        <div class="evidence-matrix-scroll"><table class="evidence-matrix evidence-outage-matrix"><thead><tr><th scope="col">중단 거점</th>${header}</tr></thead><tbody>${rows}</tbody></table></div></section>`;
+    }).join('');
+    return `<p class="evidence-outage-caption">${escape(units(audit.threshold_min,'분'))} 보행 기준 · 출발 표본 ${escape(units(audit.total_sample_points,'곳'))} · 중단 전 → 중단 후 도달 표본</p>${portfolios}`;
   }
 
   function clearPreview(repaint = true) {
