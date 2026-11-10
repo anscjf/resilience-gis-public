@@ -1,4 +1,4 @@
-"""Verified Dongjak support layers; no API keys, invented facilities or forecasts.
+"""Verified local support layers; no API keys, invented facilities or forecasts.
 
 Normal application calls only read packaged JSON. The optional preparation CLI
 converts the explicitly downloaded public source files and original DEM into
@@ -49,19 +49,25 @@ def _read_cache(folder_string):
 
 
 def get_support_layers(area_id="dongjak", bootstrap=None, *, data_dir=None):
-    """Return public support observations only for the explicit Dongjak scope.
+    """Return support observations matched to the requested region.
 
     ``complete`` concerns field/operational completeness, which is unverified.
     ``source_snapshot_complete`` in metadata instead records a full download.
     Missing or unsupported regions return empty collections, not observed zero.
     """
-    folder=Path(data_dir) if data_dir is not None else SUPPORT_DIR
-    if folder.name!="support" and (folder/"support").is_dir():folder=folder/"support"
-    layers,metadata=_read_cache(str(folder.resolve()))
     bootstrap=bootstrap or {}
     requested=str(area_id or bootstrap.get("area_id") or "dongjak")
     supported=requested=="dongjak" and bootstrap.get("area_id", "dongjak")=="dongjak"
     if not supported:
+        regional = bootstrap.get("regional_support") if bootstrap.get("area_id") == requested else None
+        if regional and regional.get("area_id") == requested:
+            layers = bootstrap.get("layers", {})
+            return {
+                "layers": {key: copy.deepcopy(layers.get(key, _fc())) for key in LAYER_FILES},
+                "availability": copy.deepcopy(regional["availability"]),
+                "metadata": copy.deepcopy(regional["metadata"]),
+                "sources": copy.deepcopy(regional["sources"]),
+            }
         return {
             "layers":{key:_fc() for key in LAYER_FILES},
             "availability":{key:{"available":False,"count":0,"complete":False,"scope":"not_acquired_for_requested_area"} for key in LAYER_FILES},
@@ -70,6 +76,9 @@ def get_support_layers(area_id="dongjak", bootstrap=None, *, data_dir=None):
                         "limitations":["요청 지역의 버스·쉼터·사면방향을 확보하지 않았으며 동작구 값을 복사하지 않음."]},
             "sources":[],
         }
+    folder=Path(data_dir) if data_dir is not None else SUPPORT_DIR
+    if folder.name!="support" and (folder/"support").is_dir():folder=folder/"support"
+    layers,metadata=_read_cache(str(folder.resolve()))
     availability={}
     for key,layer in layers.items():
         count=len(layer.get("features",[]))
@@ -103,6 +112,68 @@ def _xlsx_records(path):
 def _point_feature(lon, lat, properties):
     return {"type":"Feature","geometry":{"type":"Point","coordinates":[float(lon),float(lat)]},
             "properties":{**properties,"lon":float(lon),"lat":float(lat)}}
+
+
+def dem_gradients(elevation, dx, dy):
+    """Return slope and downslope bearing from a north-up projected DEM."""
+    import numpy as np
+
+    south, east = np.gradient(elevation, dy, dx)
+    slope = np.degrees(np.arctan(np.hypot(east, south)))
+    bearing = (np.degrees(np.arctan2(-east, south)) + 360) % 360
+    valid = np.isfinite(elevation)
+    padded = np.pad(valid, 1, constant_values=False)
+    neighborhood = np.logical_and.reduce([
+        padded[row:row+valid.shape[0], col:col+valid.shape[1]]
+        for row in range(3) for col in range(3)
+    ])
+    slope[~neighborhood] = np.nan
+    bearing[~neighborhood | (slope < 2)] = np.nan
+    return slope, bearing
+
+
+def sample_terrain_aspect(walking, dem_path):
+    """Sample the original DEM at actual walking nodes, without extrapolation."""
+    import numpy as np
+    import rasterio
+    from pyproj import Transformer
+
+    features = []
+    valid_slopes = 0
+    with rasterio.open(dem_path) as src:
+        if src.crs is None or not src.crs.is_projected or src.crs.linear_units != "metre":
+            raise ValueError("A projected metric DEM is required.")
+        if src.transform.a <= 0 or src.transform.e >= 0 or src.transform.b or src.transform.d:
+            raise ValueError("A north-up DEM is required.")
+        resolution = [abs(src.transform.a), abs(src.transform.e)]
+        elevation = src.read(1, masked=True).astype(float).filled(np.nan)
+        slope, bearing = dem_gradients(elevation, *resolution)
+        project = Transformer.from_crs(4326, src.crs, always_xy=True)
+        for node_id, node in walking.nodes(data=True):
+            lon, lat = node["lon"], node["lat"]
+            row, col = src.index(*project.transform(lon, lat))
+            if not (0 <= row < src.height and 0 <= col < src.width):
+                continue
+            valid_slopes += int(np.isfinite(slope[row, col]))
+            if np.isfinite(bearing[row, col]):
+                aspect = round(float(bearing[row, col]), 4) % 360
+                features.append(_point_feature(lon, lat, {
+                    "id": f"terrain_node_{node_id}", "node_id": int(node_id),
+                    "slope_deg": round(float(slope[row, col]), 4), "aspect_deg": aspect,
+                    "terrain_aspect_deg": aspect, "source_resolution_m": resolution[0],
+                    "metric_type": "terrain_orientation_proxy_not_weather_observation",
+                }))
+        metadata = {
+            "available": bool(features), "node_count": len(walking),
+            "valid_slope_nodes": valid_slopes, "valid_aspect_nodes": len(features),
+            "null_aspect_nodes": len(walking)-len(features),
+            "source_crs": src.crs.to_string(), "source_resolution_m": resolution,
+            "source_DEM_filename": Path(dem_path).name,
+            "method": "30m DEM 중심차분 하향 사면 방위각. 0° 북, 90° 동, 180° 남, 270° 서",
+            "flat_slope_threshold_deg": 2,
+            "mask_handling": "3×3 주변 유효 셀 필요. 범위 밖·결측·평탄 지점 방향 없음.",
+        }
+    return _fc(features), metadata
 
 
 def prepare_support_cache(raw_dir, dem_path=None):
@@ -212,16 +283,7 @@ def prepare_support_cache(raw_dir, dem_path=None):
             z=src.read(1,masked=True).filled(np.nan).astype(float)
             dx,dy=abs(src.transform.a),abs(src.transform.e)
             if src.transform.b or src.transform.d:raise ValueError("Rotated DEM needs explicit handling.")
-            grad_south,grad_east=np.gradient(z,dy,dx)
-            grad_north=-grad_south
-            slope=np.degrees(np.arctan(np.hypot(grad_east,grad_north)))
-            aspect=(np.degrees(np.arctan2(-grad_east,-grad_north))+360)%360
-            # Three-by-three valid source neighborhood; never fill across the DEM mask.
-            valid=np.isfinite(z)
-            padded=np.pad(valid,1,constant_values=False)
-            valid_neighborhood=np.logical_and.reduce([padded[r:r+valid.shape[0],c:c+valid.shape[1]] for r in range(3) for c in range(3)])
-            aspect[~valid_neighborhood | (slope<2.)]=np.nan
-            slope[~valid_neighborhood]=np.nan
+            slope,aspect=dem_gradients(z,dx,dy)
             with open(ROOT/"data/graphs.pkl","rb") as stream:walking=pickle.load(stream)["walk"]
             valid_slopes=0;valid_aspects=0
             for node_id,node in walking.nodes(data=True):

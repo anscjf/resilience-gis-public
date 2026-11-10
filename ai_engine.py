@@ -34,6 +34,8 @@ FEATURE_LABELS = {
 FEATURE_KEYS = tuple(FEATURE_LABELS)
 DEFAULT_WEIGHTS = {"demand": 0.40, "access_gap": 0.30, "slope": 0.20,
                    "price": 0.10, "vehicle": 0.00}
+MAX_HUB_COUNT = 10
+EXACT_COMBINATION_LIMIT = 50_000
 SCORE_LABELS = {
     "demand": "사회지표 가중 표본출발점 도달률",
     "access_gap": "기존 역 접근공백 가중 표본출발점 도달률",
@@ -41,6 +43,56 @@ SCORE_LABELS = {
     "price": "신뢰 가능한 지역 단위가격의 상대적 예산참고 적합도",
     "vehicle": "선정 후보의 차량도로 연결 적합도",
 }
+
+
+def combination_batches(combinations, batch_size):
+    iterator = iter(combinations)
+    while batch := list(itertools.islice(iterator, batch_size)):
+        yield batch
+
+
+def greedy_swap_site_sets(ordered_candidates, hub_count, score_batch, batch_size):
+    """Build a set, then improve it with bounded one-candidate exchanges."""
+    priority = {candidate: i for i, candidate in enumerate(ordered_candidates)}
+    checked = {}
+
+    def ordered(columns):
+        return tuple(sorted(columns, key=priority.__getitem__))
+
+    def rank(columns, metrics):
+        return (*metrics, tuple(-priority[candidate] for candidate in columns))
+
+    def choose(alternatives):
+        best = None
+        for batch in combination_batches(alternatives, batch_size):
+            complete = len(batch[0]) == hub_count
+            pending = [columns for columns in batch if columns not in checked] if complete else batch
+            scores = dict(zip(pending, score_batch(pending))) if pending else {}
+            if complete:
+                checked.update(scores)
+                scores = checked
+            for columns in batch:
+                entry = (rank(columns, scores[columns]), columns)
+                if best is None or entry[0] > best[0]:
+                    best = entry
+        return best
+
+    selected = ()
+    for _ in range(hub_count):
+        _, selected = choose(ordered((*selected, candidate))
+                             for candidate in ordered_candidates if candidate not in selected)
+
+    for _ in range(8):
+        outside = [candidate for candidate in ordered_candidates if candidate not in selected]
+        if not outside:
+            break
+        swaps = (ordered((*selected[:i], *selected[i + 1:], candidate))
+                 for i in range(hub_count) for candidate in outside)
+        best_rank, replacement = choose(swaps)
+        if best_rank <= rank(selected, checked[selected]):
+            break
+        selected = replacement
+    return selected, checked
 
 
 def _native(value: Any) -> Any:
@@ -91,6 +143,80 @@ def _metric(record: dict, *keys: str, default: Any = None) -> Any:
         if key in record and record[key] is not None:
             return record[key]
     return default
+
+
+def _county_observation(point, metric):
+    county = point.get('regional_context') or {}
+    indicator = (county.get('indicators') or {}).get(metric) or {}
+    code = str(county.get('region_code') or '')
+    if (point.get('administrative_assignment') != 'exact_polygon_covers'
+            or county.get('status') != 'observed' or indicator.get('status') != 'observed'
+            or not (len(code) == 5 and code.isdigit()) or str(indicator.get('region_code')) != code
+            or indicator.get('granularity') != '시군구'):
+        return None
+    return indicator, code
+
+
+def _county_social_column(demands, metric):
+    """Accept one comparable official indicator for every verified origin."""
+    values, county_values, signature = [], {}, None
+    for demand in demands:
+        observed = _county_observation(demand, metric)
+        if observed is None:
+            return None
+        indicator, code = observed
+        source = indicator.get('source') or {}
+        date = str(indicator.get('reference_date') or '')
+        if not date.isdigit() or len(date) != 4 or not source.get('orgId') or not source.get('tableId'):
+            return None
+        current = (date, str(source['orgId']), str(source['tableId']))
+        if signature is not None and signature != current:
+            return None
+        signature = current
+        try:
+            value = _finite(indicator.get('value'), metric)
+        except ValueError:
+            return None
+        if not 0 <= value <= 100 or code in county_values and county_values[code] != value:
+            return None
+        county_values[code] = value
+        values.append(value)
+    return np.asarray(values), signature[0], sorted(county_values)
+
+
+def _county_prices(candidates):
+    """Keep all price comparisons on one verified period and measurement basis."""
+    prices, counts, county_values, signature = [], [], {}, None
+    for candidate in candidates:
+        observed = _county_observation(candidate, 'price_per_m2_manwon')
+        if observed is None:
+            return None
+        indicator, code = observed
+        source = indicator.get('source') or {}
+        period = indicator.get('reference_period') or {}
+        current = (indicator.get('reference_date'), period.get('start'), period.get('end'), source.get('id'),
+                   source.get('publisher'), source.get('floor_area_definition'), source.get('measure'))
+        if indicator.get('unit') != '만원/㎡' or not all(current) or signature is not None and signature != current:
+            return None
+        signature = current
+        try:
+            price = _finite(indicator.get('value'), '시군구 실거래 단위가격')
+            count = _integer(indicator.get('n_transactions'), '시군구 실거래 표본수', 1, 2**31 - 1)
+        except ValueError:
+            return None
+        if price <= 0 or code in county_values and county_values[code] != (price, count):
+            return None
+        county_values[code] = (price, count)
+        prices.append(price)
+        counts.append(count)
+    basis = {'source_granularity': 'county', 'reference_date': signature[0],
+             'reference_period': {'start': signature[1], 'end': signature[2]},
+             'source_id': signature[3], 'county_region_codes': sorted(county_values)}
+    return np.asarray(prices), np.asarray(counts), basis
+
+
+class NoObservedCriteriaError(ValueError):
+    """None of the requested evaluation weights has usable source data."""
 
 
 class AIEngine:
@@ -244,11 +370,34 @@ class AIEngine:
                 raise ValueError("사회통계 비율의 관측 범위가 잘못되었습니다.")
             available_social.append(keys[0])
             social_columns.append(_minmax(column))
+        county_date = None
+        county_codes = []
+        if regional_mode and not social_columns:
+            # Regional context can compare counties, without inserting county
+            # observations into dong metrics or mixing two levels of geography.
+            county_columns = {}
+            for metric in ('older_rate_pct', 'registered_disability_rate_pct'):
+                observed = _county_social_column(demands, metric)
+                if observed is not None:
+                    county_columns[metric] = observed
+                else:
+                    missing_metrics[metric] = '모든 표본에 동일 시점·출처의 시군구 관측이 확보되지 않아 제외'
+            if county_columns:
+                county_date = max(observed[1] for observed in county_columns.values())
+                for metric, (column, date, codes) in county_columns.items():
+                    if date != county_date:
+                        missing_metrics[metric] = '다른 시점의 시군구 관측을 합산하지 않아 제외'
+                        continue
+                    county_codes = sorted(set(county_codes) | set(codes))
+                    available_social.append(metric)
+                    social_columns.append(_minmax(column))
+                    missing_metrics.pop(metric, None)
         base_weight = np.array([_finite(d.get("weight", 1), "표본 가중치") for d in demands])
         if np.any(base_weight < 0) or base_weight.sum() <= 0:
             raise ValueError("표본 가중치는 음수가 아니며 합이 양수여야 합니다.")
-        demand_weights = (base_weight * (1 + np.column_stack(social_columns).mean(axis=1))
-                          if social_columns else base_weight.copy())
+        social_adjustment = (1 + np.column_stack(social_columns).mean(axis=1)
+                             if social_columns else np.ones_like(base_weight))
+        demand_weights = base_weight * social_adjustment
         excluded = {}
         raw_gaps = [_metric(d, "station_gap_pct", "access_gap_pct") for d in demands]
         if any(v is None for v in raw_gaps):
@@ -287,6 +436,14 @@ class AIEngine:
                 value = _finite(raw_price, "지역 실거래 단위가격")
                 if value > 0:
                     prices[j] = value
+        price_weight_basis = {'source_granularity': 'unavailable'}
+        if np.isfinite(prices).all() and price_n_known.all():
+            price_weight_basis = {'source_granularity': 'legal_dong'}
+        elif regional_mode and not np.isfinite(prices).any():
+            county_prices = _county_prices(candidates)
+            if county_prices is not None:
+                prices, price_n, price_weight_basis = county_prices
+                price_n_known[:] = True
         price_reliable = np.isfinite(prices) & (price_n >= 30)
         price_quality = np.zeros(len(candidates))
         # Missing observations must not look like measured, average-price sites.
@@ -297,6 +454,7 @@ class AIEngine:
             price_quality[:] = 0.5  # Observed but n<30: existing small-sample guard.
         if price_reliable.any():
             price_quality[price_reliable] = 1 - _minmax(prices[price_reliable])
+        price_weight_basis['distinguishes_candidates'] = 'price' not in excluded and bool(np.ptp(price_quality) > 1e-12)
         vehicle_values = []
         for candidate in candidates:
             value = _metric(candidate, "vehicle_access_score")
@@ -331,28 +489,40 @@ class AIEngine:
         weights = {k: 0.0 if k in excluded else v for k, v in weights.items()}
         total_weight = sum(weights.values())
         if total_weight <= 0:
-            raise ValueError("가중치를 준 모든 기준의 실제자료가 미확보입니다. 확보된 기준에 양의 가중치를 지정하세요.")
+            raise NoObservedCriteriaError("가중치를 준 모든 기준의 실제자료가 미확보입니다. 확보된 기준에 양의 가중치를 지정하세요.")
         weights = {k: v / total_weight for k, v in weights.items()}
-        demand_mode = ("social_weighted" if available_social
+        demand_mode = ("county_weighted" if county_date is not None
+                       else "social_weighted" if available_social
                        else "unweighted_fallback" if np.allclose(base_weight, 1.0)
                        else "observed_base_sample_weights")
+        demand_weight_basis = {
+            'source_granularity': ('county' if county_date is not None
+                                   else 'administrative_dong' if available_social else 'sample'),
+            'reference_date': county_date,
+            'county_region_codes': county_codes,
+            'distinguishes_origins': bool(np.ptp(social_adjustment) > 1e-12),
+        }
         availability = {key: {"available": key not in excluded,
                               "used": key not in excluded and weights[key] > 0,
                               "requested_weight": requested_weights[key],
                               "effective_weight": weights[key],
                               "reason": excluded.get(key),
-                              "label": ("표본도달률" if key == "demand" and not available_social
-                                        else SCORE_LABELS[key])}
+                              "label": ("시군구 지표 가중 표본출발점 도달률" if key == "demand" and county_date is not None
+                                        else "표본도달률" if key == "demand" and not available_social else SCORE_LABELS[key])}
                         for key in DEFAULT_WEIGHTS}
+        if price_weight_basis['source_granularity'] == 'county':
+            availability['price']['label'] = '시군구 아파트 단위가격 상대점수'
         return {"raw": context, "candidates": candidates, "demands": demands,
                 "distances": distances, "demand_weights": demand_weights,
                 "gap_weights": gap_weights, "slope_quality": slope_quality,
                 "price_quality": price_quality, "price_reliable": price_reliable,
                 "price_n": price_n, "price_n_known": price_n_known, "vehicle_quality": vehicle_quality,
+                "price_weight_basis": price_weight_basis,
                 "radius": radius, "weights": weights, "mobility": mobility,
                 "regional_mode": regional_mode, "excluded_criteria": excluded,
                 "requested_weights": requested_weights,
                 "criterion_availability": availability, "demand_mode": demand_mode,
+                "demand_weight_basis": demand_weight_basis,
                 "available_social_metrics": available_social, "missing_social_metrics": missing_metrics}
 
     @staticmethod
@@ -465,7 +635,8 @@ class AIEngine:
         nearest_station = candidate.get("nearest_station_name") or _metric(candidate, "nearest_station_name")
         vehicle_constant = bool(np.ptp(c["vehicle_quality"]) <= 1e-12)
         price_ok = bool(c["price_reliable"][j])
-        n_price = int(c["price_n"][j]) if c["price_n_known"][j] else None
+        county_price = c['price_weight_basis']['source_granularity'] == 'county'
+        n_price = int(c["price_n"][j]) if not county_price and c["price_n_known"][j] else None
         normalized = {key: float(value) for key, value in individual["components"].items()}
         contributions = {key: 100 * c["weights"][key] * value for key, value in normalized.items()}
         single_score = 100 * individual["score"]
@@ -486,6 +657,7 @@ class AIEngine:
             "registered_disability_rate_pct": disability, "recipient_rate_pct": welfare,
             "station_gap_pct": gap, "registered_korean_population": population,
             "price_per_m2_manwon": price, "price_n_transactions": n_price,
+            "price_evaluation_granularity": c['price_weight_basis']['source_granularity'],
             "price_reliable": price_ok, "vehicle_access_m": vehicle_m,
             "vehicle_access_score": (float(c["vehicle_quality"][j])
                                      if "vehicle" not in c["excluded_criteria"] else observed("vehicle_access_score")),
@@ -500,6 +672,10 @@ class AIEngine:
                         f"행정동 역500m 직선버퍼 공백 {number(gap)}%.")
         price_text = (f"법정동 아파트 단위가격 {number(price)}만원/㎡, n={n_price if n_price is not None else '미확인'}"
                       if price is not None else "법정동 아파트 가격 관측값 없음")
+        if county_price:
+            indicator = candidate['regional_context']['indicators']['price_per_m2_manwon']
+            price_text = (f"시군구 아파트 단위가격 {number(indicator['value'])}만원/㎡, "
+                          f"n={indicator['n_transactions']}")
         if "price" in c["excluded_criteria"]:
             price_text += "; 가격 기준 제외·가중치 재정규화"
         elif not price_ok:
@@ -564,7 +740,7 @@ class AIEngine:
             raise ValueError("입지탐색 조건은 객체여야 합니다.")
         c = self._prepare_context(payload)
         m = len(c["candidates"])
-        k = _integer(payload.get("hub_count", 2), "거점 수", 1, min(3, m))
+        k = _integer(payload.get("hub_count", 2), "거점 수", 1, min(MAX_HUB_COUNT, m))
         algorithm = payload.get("algorithm", "genetic")
         if algorithm not in {"genetic", "exact"}:
             raise ValueError("algorithm은 genetic 또는 exact여야 합니다.")
@@ -572,26 +748,37 @@ class AIEngine:
         population_size = _integer(payload.get("population", 60), "세대당 조합 수", 4, 300)
         generations = _integer(payload.get("generations", 60), "세대 수", 1, 300)
         combinations = math.comb(m, k)
-        cache: dict[tuple[int, ...], dict] = {}
+        # Keep scalar ranks only. Full arrays are needed for the handful of
+        # selected/counterfactual sets, not for every exact-search combination.
+        cache: dict[tuple[int, ...], tuple] = {}
 
         def evaluate(indices: tuple[int, ...]) -> dict:
-            if indices not in cache:
-                cache[indices] = self._evaluate(indices, c)
-            return cache[indices]
+            return self._evaluate(indices, c)
+
+        def metrics(indices: tuple[int, ...]) -> tuple:
+            return self._fitness_key(indices, evaluate(indices))[:3]
 
         def key(indices: tuple[int, ...]) -> tuple:
-            return self._fitness_key(indices, evaluate(indices))
+            if indices not in cache:
+                cache[indices] = metrics(indices)
+            return (*cache[indices], tuple(-j for j in indices))
 
         history = []
         rng = np.random.default_rng(seed)
-        validation: dict = {"combinations_total": combinations, "verified": False}
-        if algorithm == "exact":
-            if combinations > 200000:
-                raise ValueError("전수검사 조합이 200,000개를 넘습니다. 후보 또는 거점 수를 줄이세요.")
-            all_sets = list(itertools.combinations(range(m), k))
-            best = max(all_sets, key=key)
+        actual_algorithm = "greedy_swap" if combinations > EXACT_COMBINATION_LIMIT else algorithm
+        validation: dict = {"combinations_total": combinations, "verified": False,
+                            "algorithm": actual_algorithm, "requested_algorithm": algorithm}
+        if actual_algorithm == "greedy_swap":
+            best, checked = greedy_swap_site_sets(tuple(range(m)), k,
+                                                   lambda batch: [metrics(columns) for columns in batch], 256)
+            cache.update(checked)
+            history.append({"generation": 0, "best": 100 * checked[best][0],
+                            "mean": 100 * math.fsum(value[0] for value in checked.values()) / len(checked)})
+            validation.update(combinations_checked=len(checked), ga_found_optimum=None, refined_by_exact=False)
+        elif algorithm == "exact":
+            best = max(itertools.combinations(range(m), k), key=key)
             history.append({"generation": 0, "best": 100 * evaluate(best)["score"],
-                            "mean": float(np.mean([evaluate(s)["score"] for s in all_sets])) * 100})
+                            "mean": 100 * math.fsum(value[0] for value in cache.values()) / combinations})
             validation.update(verified=True, combinations_checked=combinations, ga_found_optimum=None,
                               refined_by_exact=False)
         else:
@@ -606,8 +793,8 @@ class AIEngine:
             for generation in range(generations + 1):
                 ranked = sorted(population, key=key, reverse=True)
                 best = ranked[0]
-                history.append({"generation": generation, "best": 100 * evaluate(best)["score"],
-                                "mean": 100 * float(np.mean([evaluate(s)["score"] for s in ranked]))})
+                history.append({"generation": generation, "best": 100 * cache[best][0],
+                                "mean": 100 * float(np.mean([cache[s][0] for s in ranked]))})
                 if generation == generations or wanted == combinations:
                     break
                 elite_n = max(1, min(wanted, int(math.ceil(wanted * 0.10))))
@@ -635,16 +822,12 @@ class AIEngine:
                 population = next_population
             ga_best = best
             validation["ga_best_score"] = 100 * evaluate(ga_best)["score"]
-            # At most 40 choose 3 candidates is cheap enough for an exact, honest audit.
-            if combinations <= 20000:
-                exact_best = max(itertools.combinations(range(m), k), key=key)
-                found = abs(evaluate(ga_best)["score"] - evaluate(exact_best)["score"]) <= 1e-10
-                validation.update(verified=True, combinations_checked=combinations,
-                                  exact_best_score=100 * evaluate(exact_best)["score"],
-                                  ga_found_optimum=found, refined_by_exact=not found)
-                best = exact_best
-            else:
-                validation.update(combinations_checked=0, ga_found_optimum=None, refined_by_exact=False)
+            exact_best = max(itertools.combinations(range(m), k), key=key)
+            found = abs(cache[ga_best][0] - cache[exact_best][0]) <= 1e-10
+            validation.update(verified=True, combinations_checked=combinations,
+                              exact_best_score=100 * cache[exact_best][0],
+                              ga_found_optimum=found, refined_by_exact=not found)
+            best = exact_best
         result = evaluate(best)
         selected_ids = [str(c["candidates"][j]["id"]) for j in best]
         # A national candidate must never acquire Dongjak values because an
@@ -746,7 +929,7 @@ class AIEngine:
             "사회 가중치는 모든 표본에 실제 관측된 사회지표만 정규화한 평균에 1을 더합니다. 확보 지표가 없으면 기본 표본가중치만 사용합니다.",
             "수급률과 등록장애율은 독립 인구가 아니므로 인원을 합산하지 않습니다.",
             "거점까지 최소 네트워크 거리로 출발점마다 한 번만 편익을 산정하여 중복 권역을 중복 계산하지 않습니다.",
-            "주택가격은 법정동 아파트 실거래 단위가격으로 개별 유휴공간의 임대료·매입비가 아닙니다.",
+            "주택가격은 지역 아파트 실거래 단위가격으로 개별 유휴공간의 임대료·매입비가 아닙니다.",
             "가격·표본수 미확보 후보가 있으면 가격 기준을 전체 비교에서 제외하고 가중치를 재정규화합니다. 실제 관측가격의 n<30만 0.5 보호규칙을 적용하며, 30건은 탐색용 설정으로 대표성 보증이 아닙니다.",
             "면적 기반 역 500m 직선버퍼 공백은 실보행 거리나 인구 비율과 구분합니다.",
             "경사·가격의 적합도는 현재 후보집합 내부의 최소·최대값 정규화에 따른 상대 비교입니다.",
@@ -754,6 +937,10 @@ class AIEngine:
         assumptions.extend(f"제외 기준 {key}: {reason}." for key, reason in c["excluded_criteria"].items())
         if c["regional_mode"]:
             assumptions.append("동작구의 포장 통계를 이 지역의 후보·표본에 대입하지 않습니다. 시군구 집계가 제공되면 해당 집계단위의 참고지표이며 동별·개인별 분포가 아닙니다.")
+        if c['demand_mode'] == 'county_weighted':
+            assumptions.append('같은 연도와 출처의 시군구 지표로 표본을 가중합니다. 같은 시군구 내 표본에는 동일한 지표 배율을 적용합니다.')
+        if c['price_weight_basis']['source_granularity'] == 'county':
+            assumptions.append('동일 기간·출처의 시군구 아파트 단위가격으로 비교합니다. 같은 시군구의 후보에는 같은 가격 점수를 적용합니다.')
         if payload.get("condition", "normal") != "normal":
             assumptions.append("입지탐색은 보행거리·관측 지형·사회통계 기준입니다. 폭염·결빙의 인체 영향 또는 기후별 거리 변화를 예측한 결과가 아닙니다.")
         if not connection_features:
@@ -775,6 +962,8 @@ class AIEngine:
             "weights": c["weights"], "effective_weights": c["weights"],
             "requested_weights": c["requested_weights"],
             "criterion_availability": c["criterion_availability"], "demand_mode": c["demand_mode"],
+            "demand_weight_basis": c["demand_weight_basis"],
+            "price_weight_basis": c["price_weight_basis"],
             "excluded_criteria": c["excluded_criteria"],
             "available_social_metrics": c["available_social_metrics"],
             "missing_social_metrics": c["missing_social_metrics"],
@@ -785,7 +974,7 @@ class AIEngine:
                                  "social_weighted_sample_coverage_pct": round(100 * result["components"]["demand"], 4),
                                  "mean_covered_network_distance_m": result["mean_distance_m"]},
             "summary": f"{m}개 실제 도로 후보 중 {k}개를 선정했습니다. {len(c['demands'])}개 표본출발점 중 {result['covered_n']}개가 네트워크 보행반경 {c['radius']:.0f}m 안에 있습니다.",
-            "method": {"algorithm": algorithm, "scope": scope, "seed": seed,
+            "method": {"algorithm": actual_algorithm, "scope": scope, "seed": seed,
                        "population": population_size, "generations_requested": generations,
                        "generations_executed": history[-1]["generation"],
                        "formula": "조합점수=100×Σ(정규화 가중치×기준값). 도달 기준은 각 출발점에서 선정 후보까지 최소 네트워크거리≤반경.",
@@ -793,6 +982,8 @@ class AIEngine:
                        "active_criteria": [key for key in DEFAULT_WEIGHTS if c["criterion_availability"][key]["used"]],
                        "criterion_availability": c["criterion_availability"],
                        "effective_weights": c["weights"], "demand_mode": c["demand_mode"],
+                       "demand_weight_basis": c["demand_weight_basis"],
+                       "price_weight_basis": c["price_weight_basis"],
                        "excluded_criteria": c["excluded_criteria"],
                        "available_social_metrics": c["available_social_metrics"],
                        "missing_social_metrics": c["missing_social_metrics"],
@@ -823,8 +1014,12 @@ class AIEngine:
                        "tie_break": "가중점수 → 도달 표본수 → 도달 표본의 가중평균거리 → 후보순서",
                        "normalization": "고령·장애·수급 및 후보 경사·가격은 관측집합 내 min-max. 일정한 값은 0.5. 차량 입력 적합도는 0~1.",
                        "price_rule": "가격·표본수 미확보 후보가 있으면 가격 기준 제외·가중치 재정규화. 모두 관측됐을 때 n≥30만 상대 정규화하고 관측가격 n<30은 0.5 보호값.",
-                       "algorithm_operations": "중복 없는 후보 ID 조합, 3개체 토너먼트 선택, 합집합 교차, 30% 돌연변이, 상위10% 보존",
-                       "optimality": "작은 후보집합(조합≤20,000)은 전수검사하고 GA가 놓친 조합은 전수 결과로 보완합니다."},
+                       "algorithm_operations": (
+                           "후보를 한 곳씩 추가한 뒤 한 자리 교체를 최대 8회 반복"
+                           if actual_algorithm == "greedy_swap" else
+                           "중복 없는 후보 조합 전체 비교" if actual_algorithm == "exact" else
+                           "3개체 토너먼트 선택, 합집합 교차, 30% 돌연변이, 상위 10% 보존 후 전수 확인"),
+                       "optimality": "50,000개 이하 조합은 전수검사하고, 그보다 큰 조합은 평가한 후보 중 최선의 결과를 제시합니다."},
             "assumptions": list(dict.fromkeys(assumptions)), "sources": c["raw"].get("sources", []),
             "network_stats": c["raw"].get("network_stats", {}),
         })

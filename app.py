@@ -15,7 +15,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.gzip import GZipMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ConfigDict, model_validator
 
@@ -93,8 +93,8 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.1.0",
-    description="실제 공개 공간자료와 명시적인 탐색 목적함수를 사용하는 로컬 연구용 입지 선정 도구",
+    version="3.3.0",
+    description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
     redoc_url=None,
@@ -120,7 +120,7 @@ class Weights(BaseModel):
 
 class OptimizeRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
-    hub_count: int = Field(1, ge=1, le=3)
+    hub_count: int = Field(1, ge=1, le=10)
     radius_m: float = Field(500, ge=100, le=1500)
     weights: Weights = Field(default_factory=Weights)
     algorithm: Literal["genetic", "exact"] = "genetic"
@@ -128,6 +128,7 @@ class OptimizeRequest(BaseModel):
     population: int = Field(60, ge=12, le=160)
     generations: int = Field(60, ge=1, le=150)
     area_id: str = Field('dongjak', min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')
+    selection_strategy: Literal['scenario', 'robust'] = 'scenario'
     travel_mode: Literal['distance', 'time'] = 'distance'
     threshold_min: float = Field(10, ge=1, le=60)
     condition: Literal['normal', 'heat', 'ice'] = 'normal'
@@ -144,6 +145,12 @@ class OptimizeRequest(BaseModel):
     max_abs_grade: float | None = Field(None, gt=0)
     transit_mode: Literal['rail', 'combined'] = 'rail'
     transit_walk_min: float = Field(5, ge=1, le=30)
+
+    @model_validator(mode='after')
+    def robust_uses_time(self):
+        if self.selection_strategy == 'robust':
+            self.travel_mode = 'time'
+        return self
 
 
 class AreaLoadRequest(BaseModel):
@@ -188,7 +195,7 @@ def favicon():
     path = ROOT / "static" / "favicon.svg"
     if path.exists():
         return FileResponse(path, media_type="image/svg+xml")
-    return JSONResponse({}, status_code=204)
+    return Response(status_code=204)
 
 
 @app.get("/preview", include_in_schema=False)
@@ -205,12 +212,14 @@ def national_preview():
 def health():
     return {
         "status": "ok" if _engine is not None and _ai is not None else "initializing",
-        "version": "3.1.0",
+        "version": app.version,
         "uptime_seconds": round(time.time() - _started_at, 1),
         "app_id": "climategis-studio",
+        "ui_profile": "public",
         "photo_feature": False,
         "external_ai_key_required": False,
-        "features": ['directed_slope_time', 'climate_scenarios', 'bus_shelter_layers', 'weight_sensitivity'],
+        "features": ['directed_slope_time', 'climate_scenarios', 'bus_shelter_layers', 'weight_sensitivity',
+                     'robust_fixed_sites', 'multi_hub_selection', 'regional_observed_layers'],
         "engine_error": _startup_error,
     }
 
@@ -221,7 +230,7 @@ def bootstrap(area_id: str = 'dongjak'):
         gis, _ = areas().engines(area_id)
     except (KeyError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(404, '지역 없음') from exc
-    result = copy.deepcopy(gis.bootstrap())
+    result = clean_json(gis.bootstrap())
     result.setdefault("project", {})
     if area_id == 'dongjak':
         result["project"].update({
@@ -235,14 +244,16 @@ def bootstrap(area_id: str = 'dongjak'):
         "optimization": True,
         "genetic_algorithm": True,
         "exact_comparison": True,
+        "robust_fixed_sites": True,
+        "max_hub_count": 10,
         "regional_clustering": True,
         "field_photo": False,
         "offline_map": True,
     })
-    return clean_json(result)
+    return result
 
 
-@lru_cache(maxsize=32)
+@lru_cache(maxsize=8)
 def optimize_cached(serialized: str) -> dict:
     request = json.loads(serialized)
     try:
@@ -250,6 +261,7 @@ def optimize_cached(serialized: str) -> dict:
     except (KeyError, FileNotFoundError) as exc:
         raise ValueError('지역 없음') from exc
     legacy = (request.get('travel_mode', 'distance') == 'distance'
+              and request.get('selection_strategy', 'scenario') == 'scenario'
               and request.get('condition', 'normal') == 'normal'
               and request.get('mobility', 'standard') == 'standard'
               and request.get('transit_mode', 'rail') == 'rail')
@@ -385,12 +397,15 @@ def export_geojson(request: OptimizeRequest):
         "features": features,
         "selection_conditions": request.model_dump(),
         "method": result.get("method"),
+        "validation": result.get('validation'),
         "summary": result.get("summary"),
         "sources": result.get('sources', areas().engines(request.area_id)[0].bootstrap().get("sources", [])),
         "coverage_metrics": result.get('coverage_metrics'),
         "assumptions": result.get('assumptions', []),
         "data_quality": result.get('data_quality', {}),
     }
+    if 'robust' in result:
+        fc['robust'] = result['robust']
     return JSONResponse(
         clean_json(fc),
         headers={"Content-Disposition": 'attachment; filename="hub-candidates.geojson"'},

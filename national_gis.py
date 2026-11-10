@@ -23,14 +23,17 @@ import requests
 from PIL import Image
 from pyproj import Transformer
 from scipy.spatial import cKDTree
-from shapely.geometry import Point, Polygon, LineString, box, mapping
+from shapely.geometry import Point, Polygon, LineString, box, mapping, shape
 from shapely.ops import transform as geometry_transform
 
 from gis_engine import GISEngine
+from gis_layers import enrich_analysis_layers
+from urban_support_data import dem_gradients, sample_terrain_aspect
 
 
 VERSION = "national-actual-osm-v2"
-ADMIN_VERSION = "exact-admin-join-v3"
+ADMIN_VERSION = "exact-admin-join-v4"
+ADMIN_FILENAME = "HangJeongDong_ver20261001.geojson"
 CRS = 5179
 TO_XY = Transformer.from_crs(4326, CRS, always_xy=True)
 TO_LL = Transformer.from_crs(CRS, 4326, always_xy=True)
@@ -55,6 +58,66 @@ def feat(geometry, properties):
 def write_json(path, obj):
     Path(path).write_text(json.dumps(obj, ensure_ascii=False, allow_nan=False,
                                     separators=(",", ":")), encoding="utf8")
+
+
+def terrain_cells(extent, slope=None, transform=None):
+    """Partition the whole extent, accounting separately for unobserved cells."""
+    minx, miny, maxx, maxy = extent.bounds
+    if transform and (transform.b or transform.d or transform.a <= 0 or transform.e >= 0):
+        raise ValueError("The terrain grid requires a north-up raster.")
+    observed, missing = [], []
+    weighted_area = 0.
+    total_cells = 0
+    for x in range(math.floor(minx / 100) * 100, math.ceil(maxx / 100) * 100, 100):
+        for y in range(math.floor(miny / 100) * 100, math.ceil(maxy / 100) * 100, 100):
+            cell = box(x, y, x+100, y+100).intersection(extent)
+            if cell.is_empty or cell.area == 0:
+                continue
+            total_cells += 1
+            value, fraction, count = None, 0., 0
+            if slope is not None:
+                left, bottom, right, top = cell.bounds
+                left_col, right_col = (left-transform.c)/transform.a, (right-transform.c)/transform.a
+                top_row, bottom_row = (top-transform.f)/transform.e, (bottom-transform.f)/transform.e
+                col0, row0 = math.floor(left_col), math.floor(top_row)
+                col1, row1 = math.ceil(right_col), math.ceil(bottom_row)
+                r0, c0 = max(0, row0), max(0, col0)
+                r1, c1 = min(slope.shape[0], row1), min(slope.shape[1], col1)
+                if r1 > r0 and c1 > c0:
+                    cols, rows = np.arange(c0, c1), np.arange(r0, r1)
+                    widths = np.minimum(cols+1, right_col) - np.maximum(cols, left_col)
+                    heights = np.minimum(rows+1, bottom_row) - np.maximum(rows, top_row)
+                    weights = np.outer(heights, widths)
+                    samples = slope[r0:r1, c0:c1]
+                    valid = (weights > 0) & np.isfinite(samples)
+                    count = int(valid.sum())
+                    if count:
+                        value = round(float(np.average(samples[valid], weights=weights[valid])), 2)
+                        fraction = float(weights[valid].sum()) / ((right_col-left_col)*(bottom_row-top_row))
+                        if math.isclose(fraction, 1., abs_tol=1e-10):
+                            fraction = 1.
+            weighted_area += fraction * cell.area
+            properties = {
+                "slope_deg": value, "cell_m": 100, "source": "Terrain Tiles DEM",
+                "valid_samples": count, "sample_coverage_pct": round(100*fraction, 2),
+                "terrain_status": "observed" if fraction == 1 else "partial" if count else "missing",
+            }
+            feature = feat(mapping(geometry_transform(TO_LL.transform, cell)), properties)
+            if count:
+                observed.append(feature)
+            if fraction < 1:
+                missing.append(feature)
+    missing_count = total_cells - len(observed)
+    coverage = {
+        "status": "complete" if not missing else "partial" if observed else "unavailable",
+        "total_grid_cells": total_cells, "observed_grid_cells": len(observed),
+        "partial_grid_cells": len(missing)-missing_count, "missing_grid_cells": missing_count,
+        "coverage_pct": round(100*weighted_area/extent.area, 2),
+        "raster_resolution_m": [abs(transform.a), abs(transform.e)] if transform else None,
+        "grid_size_m": 100, "distance_crs": "EPSG:5179",
+        "method": "수집경계 안에서 유효 원자료 셀과 겹치는 면적을 집계한 자료 수집률",
+    }
+    return fc(observed), fc(missing), coverage
 
 
 def _download(url, path, *, min_interval=1.1, timeout=70):
@@ -97,13 +160,23 @@ class NationalGISEngine(GISEngine):
 
 
 class NationalGISManager:
-    def __init__(self, data_dir: Path, default_engine=None):
+    def __init__(self, data_dir: Path, default_engine=None, *, fallback_cache_dir=None):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.default_engine = default_engine
+        self.cache_dirs = [self.data_dir]
+        if fallback_cache_dir is not None and Path(fallback_cache_dir).resolve() != self.data_dir.resolve():
+            self.cache_dirs.append(Path(fallback_cache_dir))
         self._engines = {}
         self._lock = threading.RLock()
         self._admin = None
+
+    def _cache_folder(self, area_id):
+        for directory in self.cache_dirs:
+            folder = directory / area_id
+            if all((folder / name).is_file() for name in ("bootstrap.json", "candidate_context.json", "graphs.pkl")):
+                return folder
+        return None
 
     def get_engine(self, area_id):
         if area_id in {"dongjak", "default", None} and self.default_engine is not None:
@@ -113,14 +186,24 @@ class NationalGISManager:
             raise ValueError("유효하지 않은 분석지역 ID입니다.")
         with self._lock:
             if area_id not in self._engines:
-                folder = self.data_dir / area_id
-                if not (folder / "bootstrap.json").is_file():
+                folder = self._cache_folder(area_id)
+                if folder is None:
                     raise ValueError("아직 준비되지 않은 분석지역입니다.")
-                self._engines[area_id] = NationalGISEngine(folder)
+                # Keep one regional graph on the public container's memory budget.
+                self._engines.clear()
+                engine = NationalGISEngine(folder)
+                bootstrap = engine.bootstrap()
+                lat, lon = bootstrap["center"]
+                radius = bootstrap["radius_m"]
+                extent = self._set_extent(bootstrap, lat, lon, radius)
+                self._enrich_administration(engine, extent)
+                self._enrich_support(engine, extent)
+                enrich_analysis_layers(bootstrap)
+                self._engines[area_id] = engine
             return self._engines[area_id]
 
-    def prepare_region(self, lat, lon, radius_m=1200, region_name=None,
-                       region_code=None, name=None, **kwargs):
+    @staticmethod
+    def _area_key(lat, lon, radius_m, region_code):
         lat, lon, radius_m = float(lat), float(lon), float(radius_m)
         if not math.isfinite(lat + lon + radius_m) or not (32 <= lat <= 39.5 and 124 <= lon <= 132):
             raise ValueError("대한민국 주변의 유효한 위도·경도가 필요합니다.")
@@ -129,50 +212,80 @@ class NationalGISManager:
         radius_m = int(round(radius_m))
         request = {"lat": round(lat, 6), "lon": round(lon, 6), "radius_m": radius_m,
                    "region_code": str(region_code or ""), "version": VERSION}
-        area_id = "area_" + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:12]
+        return "area_" + hashlib.sha256(json.dumps(request, sort_keys=True).encode()).hexdigest()[:12]
+
+    def cached_region_id(self, lat, lon, radius_m=1200, region_code=None):
+        area_id = self._area_key(lat, lon, radius_m, region_code)
+        return area_id if self._cache_folder(area_id) is not None else None
+
+    def prepare_region(self, lat, lon, radius_m=1200, region_name=None,
+                       region_code=None, name=None, **kwargs):
+        area_id = self._area_key(lat, lon, radius_m, region_code)
+        lat, lon, radius_m = float(lat), float(lon), int(round(float(radius_m)))
         folder = self.data_dir / area_id
         with self._lock:
-            cached = (folder / "bootstrap.json").is_file() and (folder / "graphs.pkl").is_file()
+            cached = self._cache_folder(area_id) is not None
             if not cached:
+                self._engines.clear()
                 folder.mkdir(parents=True, exist_ok=True)
                 self._prepare(folder, area_id, lat, lon, radius_m,
                               str(region_name or name or "선택지역"), region_code)
-                self._engines.pop(area_id, None)
             engine = self.get_engine(area_id)
-            self._enrich_administration(engine, lat, lon, radius_m)
             bootstrap = engine.bootstrap()
         return {"area_id": area_id, "status": "ready", "cache_hit": cached,
                 "area_name": bootstrap["area_name"], "bootstrap": bootstrap,
                 "availability": bootstrap["availability"], "data_status": bootstrap["data_status"]}
 
-    def _enrich_administration(self, engine, lat, lon, radius):
+    @staticmethod
+    def _set_extent(bootstrap, lat, lon, radius):
+        """Keep the projected data envelope, analysis radius and boundaries separate."""
+        cx, cy = TO_XY.transform(lon, lat)
+        extent = box(cx-radius, cy-radius, cx+radius, cy+radius)
+        layers = bootstrap["layers"]
+        layers["collection_extent"] = fc([feat(mapping(geometry_transform(TO_LL.transform, extent)), {
+            "name": "도로·지형 수집범위", "kind": "collection_extent_not_administrative_boundary",
+            "distance_crs": "EPSG:5179", "radius_m": radius,
+        })])
+        circle = geometry_transform(TO_LL.transform, Point(cx, cy).buffer(radius, quad_segs=64))
+        layers["analysis_boundary"] = fc([feat(mapping(circle), {
+            "name": "분석 반경", "kind": "analysis_radius_not_administrative_boundary",
+            "distance_crs": "EPSG:5179", "radius_m": radius,
+        })])
+        bootstrap["collection_bounds"] = bootstrap["bounds"]
+        return extent
+
+    def _enrich_administration(self, engine, extent):
         """Use exact polygon containment; county statistics remain county context."""
         import geopandas as gpd
-        from shapely.geometry import shape
-        from gis_layers import enrich_analysis_layers
         bootstrap,context=engine._bootstrap,engine._context
-        if bootstrap.get("administration_enriched_version")==ADMIN_VERSION:return
+        layers = bootstrap["layers"]
+        for key in ("district", "dongs"):
+            layers[key] = fc(feature for feature in layers.get(key, fc())["features"]
+                             if feature["properties"].get("kind") == "administrative_boundary")
         try:
             if self._admin is None:
-                path=self.data_dir/"admin"/"HangJeongDong_ver20261001.geojson"
-                _download("https://raw.githubusercontent.com/vuski/admdongkor/master/ver20261001/HangJeongDong_ver20261001.geojson",path,timeout=120)
+                path = next((directory / "admin" / ADMIN_FILENAME for directory in self.cache_dirs
+                             if (directory / "admin" / ADMIN_FILENAME).is_file()), None)
+                if path is None:
+                    raise FileNotFoundError("전국 행정동 경계 원자료 미확보")
                 self._admin=gpd.read_file(path).to_crs(4326)
             admin=self._admin
-            cx,cy=TO_XY.transform(lon,lat)
-            extent_ll=geometry_transform(TO_LL.transform,box(cx-radius,cy-radius,cx+radius,cy+radius))
-            circle_ll=geometry_transform(TO_LL.transform,Point(cx,cy).buffer(radius,resolution=64))
+            extent_ll=geometry_transform(TO_LL.transform,extent)
             indices=admin.sindex.query(extent_ll,predicate="intersects")
             selected=admin.iloc[sorted(set(int(i) for i in indices))]
-            counties=set(str(v) for v in selected["sgg"])
+            counties = {str(v) for v in selected["sgg"]}
+            county_rows = {code: admin[admin["sgg"].astype(str) == code] for code in counties}
             regional={};lookup=None
             try:
                 from national_stats import lookup_region_stats
                 lookup=lookup_region_stats
             except ImportError:pass
-            for county_code in counties:
-                rows=admin[admin["sgg"].astype(str)==county_code]
-                fullname=str(rows.iloc[0]["adm_nm"]).rsplit(" ",1)[0]
-                regional[county_code]=lookup(fullname,region_code=county_code) if lookup else None
+            for county_code in sorted(counties):
+                row = county_rows[county_code].iloc[0]
+                fullname = str(row["adm_nm"]).rsplit(" ", 1)[0]
+                # adm_cd2 uses the Ministry of the Interior system; sgg uses SGIS codes.
+                mois_code = str(row["adm_cd2"])[:5]
+                regional[county_code] = lookup(fullname, region_code=mois_code) if lookup else None
             for collection in [context["candidates"],context["demand_points"],bootstrap["candidates"],bootstrap["hubs"],bootstrap.get("demand_points",[])]:
                 for p in collection:
                     point=Point(p["lon"],p["lat"])
@@ -190,48 +303,209 @@ class NationalGISManager:
                              regional_context=regional.get(county),statistical_granularity="시군구 맥락자료; 동별 관측값 아님")
             district_features=[]
             for county in sorted(counties):
-                rows=admin[admin["sgg"].astype(str)==county]
+                rows=county_rows[county]
                 geom=rows.geometry.union_all()
-                district_features.append(feat(mapping(geom),dict(name=str(rows.iloc[0]["adm_nm"]).rsplit(" ",1)[0],county_code=county,kind="administrative_boundary",boundary_year="2026-10-01",source="SGIS 기반 admdongkor 재가공")))
+                district_features.append(feat(mapping(geom),dict(name=str(rows.iloc[0]["adm_nm"]).rsplit(" ",1)[0],county_code=county,kind="administrative_boundary",boundary_verified=True,boundary_year="2026-10-01",source="SGIS 기반 admdongkor 재가공",regional_context=regional.get(county))))
             bootstrap["layers"]["district"]=fc(district_features)
             dong_features=[]
             for _,row in selected.iterrows():
                 full=str(row["adm_nm"])
                 dong_features.append(feat(mapping(row.geometry),dict(name=full.rsplit(" ",1)[-1],adm_name=full.rsplit(" ",1)[-1],adm_full_name=full,
                     adm_cd=str(row["adm_cd"]),adm_cd2=str(row["adm_cd2"]),county_code=str(row["sgg"]),
-                    elderly_pct=None,disability_pct=None,welfare_pct=None,boundary_year="2026-10-01",kind="administrative_boundary")))
+                    elderly_pct=None,disability_pct=None,welfare_pct=None,boundary_year="2026-10-01",kind="administrative_boundary",boundary_verified=True)))
             bootstrap["layers"]["dongs"]=fc(dong_features)
-            bootstrap["layers"]["analysis_boundary"]=fc([feat(mapping(circle_ll),dict(name="분석 반경",radius_m=radius,kind="analysis_radius_not_administrative_boundary",distance_crs="EPSG:5179"))])
-            bootstrap["availability"]["administrative_boundary"]=True
-            bootstrap["data_status"]["administrative_boundary"]="loaded_actual_administrative_polygons"
+            bootstrap["availability"]["administrative_boundary"]=bool(district_features)
+            bootstrap["data_status"]["administrative_boundary"]="loaded_actual_administrative_polygons" if district_features else "no_matching_administrative_polygons"
             bootstrap["regional_statistics"]=list(x for x in regional.values() if x is not None)
             context["regional_statistics"]=bootstrap["regional_statistics"]
-            bootstrap["availability"]["regional_statistics"]=bool(bootstrap["regional_statistics"])
-            bootstrap["data_status"]["social"]="county_context_only" if bootstrap["regional_statistics"] else "not_loaded"
+            observed_stats = any(item.get("status") == "observed" for item in bootstrap["regional_statistics"])
+            bootstrap["availability"]["regional_statistics"]=observed_stats
+            bootstrap["data_status"]["social"]="county_context_only" if observed_stats else "not_loaded"
+            prices = []
+            for district in district_features:
+                properties = district["properties"]
+                stats = properties["regional_context"] or {}
+                price = stats.get("indicators", {}).get("price_per_m2_manwon", {})
+                if price.get("value") is None:
+                    continue
+                part = shape(district["geometry"]).intersection(extent_ll)
+                if part.is_empty or part.geom_type not in {"Polygon", "MultiPolygon"}:
+                    continue
+                prices.append(feat(mapping(part), {
+                    "name": properties["name"], "county_code": properties["county_code"],
+                    "price_per_m2_manwon": price["value"],
+                    "price_n_transactions": stats["metrics"].get("price_n_transactions"),
+                    "price_granularity": price.get("granularity"),
+                    "price_reference_date": price.get("reference_date"),
+                    "price_reference_period": price.get("reference_period"),
+                    "price_source": price.get("source"), "context_only": True,
+                }))
+            layers["prices"] = fc(prices)
+            bootstrap["availability"]["prices"] = bool(prices)
+            bootstrap["data_status"]["prices"] = "county_context_only" if prices else "not_loaded"
             source=dict(name="전국 행정동 경계",publisher="SGIS 기반 vuski/admdongkor 재가공",url="https://github.com/vuski/admdongkor/tree/master/ver20261001",year="2026-10-01",detail="행정동·구 공간 포함관계; 지적 경계가 아님",license="CC BY 4.0 (repository)")
-            bootstrap["sources"].append(source);context["sources"].append(source)
+            observed_sources = [source]
+            for item in bootstrap["regional_statistics"]:
+                for indicator in item.get("indicators", {}).values():
+                    reference = indicator.get("source")
+                    if not reference:
+                        continue
+                    observed_sources.append({
+                        **reference, "name": reference.get("name") or reference.get("title"),
+                        "publisher": reference.get("publisher") or reference.get("provider"),
+                        "year": indicator.get("reference_date"), "granularity": indicator.get("granularity"),
+                    })
+            for collection in (bootstrap["sources"], context["sources"]):
+                for reference in observed_sources:
+                    if not any(item.get("url") == reference.get("url") for item in collection):
+                        collection.append(reference)
             bootstrap["assumptions"][0]="분석망은 선택 좌표 주변 사각 수집범위이며, 원형 분석반경·실제 행정경계는 별도 레이어로 구분한다."
             context["assumptions"][0]=bootstrap["assumptions"][0]
             bootstrap["administration_enriched_version"]=ADMIN_VERSION
-            bootstrap["layers"].pop("analysis",None)
-            enrich_analysis_layers(bootstrap)
-            for key in ["district","dongs","analysis_boundary","station_buffers","analysis"]:
-                write_json(engine.data_dir/f"{key}.geojson",bootstrap["layers"][key])
-            write_json(engine.data_dir/"bootstrap.json",bootstrap)
-            write_json(engine.data_dir/"candidate_context.json",context)
-            metadata_path=engine.data_dir/"GIS_metadata.json"
-            metadata=json.loads(metadata_path.read_text(encoding="utf8"))
-            metadata.update(administration_source=source,administrative_dongs=len(dong_features),administrative_counties=len(district_features),
-                            county_codes=sorted(counties),availability=bootstrap["availability"],data_status=bootstrap["data_status"],
-                            social_granularity="시군구 맥락; 동별 점수에 사용하지 않음",
-                            unmatched_admin_points=[p["id"] for p in context["candidates"]+context["demand_points"] if p.get("adm_cd") is None])
-            write_json(metadata_path,metadata)
+            layers.pop("analysis",None)
         except Exception as exc:
-            bootstrap["layers"]["analysis_boundary"]=fc([feat(mapping(geometry_transform(TO_LL.transform,Point(*TO_XY.transform(lon,lat)).buffer(radius,resolution=64))),dict(name="분석 반경",kind="analysis_radius_not_administrative_boundary",radius_m=radius))])
-            bootstrap["layers"]["district"]=fc();bootstrap["layers"]["dongs"]=fc()
-            bootstrap["availability"]["administrative_boundary"]=False
-            bootstrap["data_status"]["administrative_boundary"]="unavailable"
-            bootstrap["assumptions"].append(f"전국 행정경계 연결 실패: {type(exc).__name__}: {exc}. 분석반경만 표시함.")
+            # Keep previously verified polygons if the optional national source is absent.
+            has_boundary = bool(layers["district"]["features"])
+            bootstrap["availability"]["administrative_boundary"] = has_boundary
+            bootstrap["data_status"]["administrative_boundary"] = "cached_verified" if has_boundary else "unavailable"
+            bootstrap["assumptions"].append(f"행정경계 원자료 연결 실패: {type(exc).__name__}")
+
+    @staticmethod
+    def _osm_bus_stops(folder, extent):
+        compact = folder / "regional_bus_stops.geojson"
+        if compact.is_file():
+            try:
+                cache = json.loads(compact.read_text(encoding="utf8"))
+                if (cache.get("area_id") == folder.name and cache.get("type") == "FeatureCollection"
+                        and isinstance(cache.get("features"), list)):
+                    features = {}
+                    for feature in cache["features"]:
+                        geometry = feature["geometry"]
+                        properties = feature["properties"]
+                        osm_id = str(properties.get("osm_node_id") or "")
+                        if (geometry["type"] != "Point" or properties.get("source") != "OpenStreetMap contributors"
+                                or properties.get("kind") != "bus_stop" or not osm_id.isdigit()):
+                            continue
+                        lon, lat = map(float, geometry["coordinates"])
+                        if math.isfinite(lon + lat) and extent.covers(Point(*TO_XY.transform(lon, lat))):
+                            features[osm_id] = feat(mapping(Point(lon, lat)), {
+                                "id": f"osm_bus_stop_{osm_id}", "name": properties.get("name") or "버스정류소",
+                                "osm_node_id": osm_id, "kind": "bus_stop", "lon": lon, "lat": lat,
+                                "source": "OpenStreetMap contributors", "service_operation_verified": False,
+                            })
+                    return fc(features.values()), {**cache["source_xml"], "source_cache": compact.name}
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                pass
+        files = sorted((folder / "raw").glob("*.osm"))
+        stops = {}
+        parsed = 0
+        for path in files:
+            try:
+                root = ET.parse(path).getroot()
+            except (ET.ParseError, OSError):
+                continue
+            if root.tag != "osm":
+                continue
+            parsed += 1
+            for node in root.iterfind("node"):
+                tags = {tag.attrib["k"]: tag.attrib["v"] for tag in node.findall("tag")}
+                if not (tags.get("highway") == "bus_stop" or
+                        (tags.get("public_transport") == "platform" and tags.get("bus") == "yes")):
+                    continue
+                lon, lat = float(node.attrib["lon"]), float(node.attrib["lat"])
+                if not extent.covers(Point(*TO_XY.transform(lon, lat))):
+                    continue
+                osm_id = node.attrib["id"]
+                stops[osm_id] = feat(mapping(Point(lon, lat)), {
+                    "id": f"osm_bus_stop_{osm_id}", "name": tags.get("name") or "버스정류소",
+                    "osm_node_id": osm_id, "kind": "bus_stop", "lon": lon, "lat": lat,
+                    "source": "OpenStreetMap contributors", "service_operation_verified": False,
+                })
+        return fc(stops.values()), {"cached_xml_parts": len(files), "parsed_xml_parts": parsed}
+
+    def _enrich_support(self, engine, extent):
+        import rasterio
+
+        bootstrap = engine.bootstrap()
+        layers = bootstrap["layers"]
+        folder = engine.data_dir
+        dem_path = folder / "terrain_dem_30m_epsg5179.tif"
+        slope_path = folder / "terrain_slope_30m_epsg5179.tif"
+        aspect, aspect_metadata = fc(), {"available": False, "reason": "source_DEM_not_cached"}
+        bus, bus_metadata = self._osm_bus_stops(folder, extent)
+        if dem_path.is_file():
+            try:
+                aspect, aspect_metadata = sample_terrain_aspect(engine.walk, dem_path)
+            except (OSError, ValueError, rasterio.errors.RasterioError) as exc:
+                aspect_metadata = {"available": False, "reason": type(exc).__name__}
+        if not bootstrap.get("terrain_coverage"):
+            terrain, missing, coverage = None, None, None
+            if slope_path.is_file():
+                try:
+                    with rasterio.open(slope_path) as raster:
+                        if raster.crs is not None and raster.crs.to_epsg() == CRS:
+                            slope = raster.read(1, masked=True).astype(float).filled(np.nan)
+                            terrain, missing, coverage = terrain_cells(extent, slope, raster.transform)
+                except (OSError, ValueError, rasterio.errors.RasterioError):
+                    pass
+            if coverage is None:
+                # Existing portable builds may retain verified vector cells without the rasters.
+                terrain = layers.get("terrain", fc())
+                if terrain["features"]:
+                    from shapely.ops import unary_union
+
+                    valid = [geometry_transform(TO_XY.transform, shape(item["geometry"]))
+                             for item in terrain["features"] if item["properties"].get("slope_deg") is not None]
+                    gap = extent.difference(unary_union(valid))
+                    observed_area = extent.area - gap.area
+                    coverage = {
+                        "status": "retained_grid_only", "observed_grid_cells": len(valid),
+                        "coverage_pct": round(100*observed_area/extent.area, 2),
+                        "grid_size_m": 100, "raster_resolution_m": None,
+                        "method": "저장된 경사 격자의 수집경계 내 면적 비율. 원 DEM은 캐시 미확보.",
+                    }
+                    missing = fc([feat(mapping(geometry_transform(TO_LL.transform, gap)), {
+                        "slope_deg": None, "cell_m": 100, "terrain_status": "missing",
+                    })]) if not gap.is_empty and gap.area > 1 else fc()
+                else:
+                    terrain, missing, coverage = terrain_cells(extent)
+            layers["terrain"], layers["terrain_missing"] = terrain, missing
+            bootstrap["terrain_coverage"] = coverage
+        bootstrap["availability"]["terrain"] = bool(layers["terrain"]["features"])
+        bootstrap["data_status"]["terrain"] = bootstrap["terrain_coverage"]["status"]
+        layers.update(bus_stops=bus, heat_shelters=fc(), cold_shelters=fc(), terrain_aspect=aspect)
+        sources = []
+        if bus["features"]:
+            sources.append({
+                "name": "버스정류소 위치 (OSM)", "publisher": "OpenStreetMap contributors",
+                "url": "https://www.openstreetmap.org/copyright", "license": "ODbL",
+                "method": "현 수집영역 OSM 노드 highway=bus_stop 또는 public_transport=platform 및 bus=yes",
+            })
+        if aspect_metadata["available"]:
+            sources.append({
+                "name": "사면방향", "publisher": "Mapzen Terrain Tiles",
+                "url": "https://registry.opendata.aws/terrain-tiles/",
+                "method": aspect_metadata["method"],
+            })
+        availability = {}
+        for key in ("bus_stops", "heat_shelters", "cold_shelters", "terrain_aspect"):
+            count = len(layers[key]["features"])
+            availability[key] = {
+                "available": bool(count), "count": count, "complete": False,
+                "scope": "selected_collection_extent" if count else "not_acquired_for_requested_area",
+            }
+            bootstrap["data_status"][key] = "loaded" if count else "not_acquired"
+        bootstrap["regional_support"] = {
+            "area_id": bootstrap["area_id"], "availability": availability, "sources": sources,
+            "metadata": {
+                "requested_area_id": bootstrap["area_id"], "missing_is_not_zero": True,
+                "scope": "선택 수집영역",
+                "bus_stops": bus_metadata, "terrain_aspect": aspect_metadata,
+                "limitations": ["OSM의 버스정류소 관측은 노선·운행·승하차 가능을 확인하지 않음.",
+                                "해당 지역 쉼터 자료 미확보. 동작구 시설 자료와 분리.",
+                                "DEM 사면방향은 결빙 관측값과 구분."],
+            },
+        }
 
     def _fetch_osm(self, folder, bounds):
         west, south, east, north = bounds
@@ -276,40 +550,44 @@ class NationalGISManager:
         zoom=12; total=2**zoom
         def tile(lon,lat):
             return int((lon+180)/360*total), int((1-math.asinh(math.tan(math.radians(lat)))/math.pi)/2*total)
-        left,top=tile(west,north);right,bottom=tile(east,south)
-        mosaic=np.zeros(((bottom-top+1)*256,(right-left+1)*256),dtype="float32")
+        # A source halo keeps the resampling and slope neighborhood valid at the data edge.
+        padded = geometry_transform(TO_LL.transform, box(*extent.buffer(120).bounds)).bounds
+        left,top=tile(padded[0],padded[3]);right,bottom=tile(padded[2],padded[1])
+        mosaic=np.full(((bottom-top+1)*256,(right-left+1)*256),np.nan,dtype="float32")
+        failed_tiles = []
         for x in range(left,right+1):
             for y in range(top,bottom+1):
                 path=self.data_dir/"terrain_tiles"/str(zoom)/str(x)/f"{y}.png"
-                raw,_=_download(f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom}/{x}/{y}.png",path,min_interval=.25)
-                rgb=np.asarray(Image.open(io.BytesIO(raw)).convert("RGB"),dtype=np.float32)
+                try:
+                    raw,_=_download(f"https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{zoom}/{x}/{y}.png",path,min_interval=.25,timeout=20)
+                    with Image.open(io.BytesIO(raw)) as image:
+                        rgb=np.asarray(image.convert("RGB"),dtype=np.float32)
+                    if rgb.shape != (256, 256, 3):
+                        raise ValueError("Unexpected Terrain Tiles dimensions.")
+                except (OSError, ValueError, RuntimeError, requests.RequestException) as exc:
+                    failed_tiles.append({"z": zoom, "x": x, "y": y, "error": type(exc).__name__})
+                    continue
                 mosaic[(y-top)*256:(y-top+1)*256,(x-left)*256:(x-left+1)*256]=rgb[:,:,0]*256+rgb[:,:,1]+rgb[:,:,2]/256-32768
+        acquisition = {"requested_tiles": (right-left+1)*(bottom-top+1), "failed_tiles": failed_tiles,
+                       "source_halo_m": 120}
+        if not np.isfinite(mosaic).any():
+            terrain, missing, coverage = terrain_cells(extent)
+            coverage.update(acquisition)
+            return None, None, None, terrain, missing, coverage, None
         half=20037508.342789244;tile_width=half*2/total
         src_bounds=(-half+left*tile_width,half-(bottom+1)*tile_width,-half+(right+1)*tile_width,half-top*tile_width)
         src_transform=from_bounds(*src_bounds,mosaic.shape[1],mosaic.shape[0])
         transform,width,height=calculate_default_transform(3857,CRS,mosaic.shape[1],mosaic.shape[0],*src_bounds,resolution=30)
         dem=np.full((height,width),np.nan,dtype="float32")
         reproject(mosaic,dem,src_transform=src_transform,src_crs=3857,dst_transform=transform,dst_crs=CRS,
-                  src_nodata=None,dst_nodata=np.nan,resampling=Resampling.bilinear)
-        gy,gx=np.gradient(dem,30.,30.);slope=np.degrees(np.arctan(np.hypot(gx,gy)))
+                  src_nodata=np.nan,dst_nodata=np.nan,resampling=Resampling.bilinear)
+        slope, _ = dem_gradients(dem, abs(transform.a), abs(transform.e))
         for filename,arr in [("terrain_dem_30m_epsg5179.tif",dem),("terrain_slope_30m_epsg5179.tif",slope)]:
             with rasterio.open(folder/filename,"w",driver="GTiff",width=width,height=height,count=1,
                                dtype="float32",crs=f"EPSG:{CRS}",transform=transform,nodata=np.nan,compress="deflate") as out:
                 out.write(arr,1)
-        terrain=[]
-        # Display exact100m projected cells; source slope samples remain approximately30m.
-        minx,miny,maxx,maxy=extent.bounds;inverse=~transform
-        for x1 in range(int(math.floor(minx/100))*100,int(math.ceil(maxx/100))*100,100):
-            for y1 in range(int(math.floor(miny/100))*100,int(math.ceil(maxy/100))*100,100):
-                cell=box(x1,y1,x1+100,y1+100)
-                if not extent.covers(cell.centroid):continue
-                col0,row0=inverse*(x1,y1+100);col1,row1=inverse*(x1+100,y1)
-                row0,row1=max(0,int(math.floor(row0))),min(height,int(math.ceil(row1)))
-                col0,col1=max(0,int(math.floor(col0))),min(width,int(math.ceil(col1)))
-                if row1<=row0 or col1<=col0:continue
-                value=float(np.nanmean(slope[row0:row1,col0:col1]))
-                if math.isfinite(value):
-                    terrain.append(feat(mapping(geometry_transform(TO_LL.transform,cell)),{"slope_deg":round(value,2),"cell_m":100,"source":"Terrain Tiles DEM","aggregation":"100m cell intersecting30m raster samples mean"}))
+        terrain, missing, coverage = terrain_cells(extent, slope, transform)
+        coverage.update(acquisition)
         # A geographically correct imageOverlay raster in Web Mercator.
         merc=Transformer.from_crs(4326,3857,always_xy=True)
         wx,sy=merc.transform(west,south);ex,ny=merc.transform(east,north)
@@ -319,14 +597,15 @@ class NationalGISManager:
         crop=mosaic[r0:r1,c0:c1];dy,dx=np.gradient(crop,tile_width/256,tile_width/256)
         sl=np.arctan(np.hypot(dx,dy));aspect=np.arctan2(-dx,dy)
         illumination=np.sin(math.radians(45))*np.cos(sl)+np.cos(math.radians(45))*np.sin(sl)*np.cos(math.radians(315)-aspect)
-        gray=np.clip(illumination*210+30,0,255).astype("uint8")
-        rgba=np.dstack([gray,gray,gray,np.full_like(gray,120)])
+        gray=np.nan_to_num(np.clip(illumination*210+30,0,255)).astype("uint8")
+        alpha=np.where(np.isfinite(illumination),120,0).astype("uint8")
+        rgba=np.dstack([gray,gray,gray,alpha])
         image=Image.fromarray(rgba);image.save(folder/"hillshade.png")
         from_merc=Transformer.from_crs(3857,4326,always_xy=True)
         iw,inorth=from_merc.transform(*(src_transform*(c0,r0)))
         ie,isouth=from_merc.transform(*(src_transform*(c1,r1)))
         data_url="data:image/png;base64,"+base64.b64encode((folder/"hillshade.png").read_bytes()).decode()
-        return dem,slope,transform,fc(terrain),{"url":data_url,"image_url":data_url,"bounds":[[isouth,iw],[inorth,ie]],"opacity":.4}
+        return dem,slope,transform,terrain,missing,coverage,{"url":data_url,"image_url":data_url,"bounds":[[isouth,iw],[inorth,ie]],"opacity":.4}
 
     def _prepare(self, folder, area_id, lat, lon, radius, name, region_code):
         started=time.monotonic();cx,cy=TO_XY.transform(lon,lat)
@@ -344,16 +623,17 @@ class NationalGISManager:
                     nodes[int(element.attrib["id"])]=dict(lon=xlon,lat=ylat,x=x,y=y,tags=tags,elevation_m=None,terrain_slope_deg=None)
                 elif element.tag=="way":
                     ways[int(element.attrib["id"])]=dict(refs=[int(n.attrib["ref"]) for n in element.findall("nd")],tags=tags)
-        terrain_layer=fc();hillshade=None;terrain_error=None
+        terrain_layer=fc();terrain_missing=fc();coverage=None;hillshade=None;terrain_error=None
         try:
-            dem,slope,tr,terrain_layer,hillshade=self._terrain(folder,bounds,extent)
-            inverse=~tr
-            for n in nodes.values():
-                col,row=inverse*(n["x"],n["y"]);row,col=int(row),int(col)
-                if 0<=row<dem.shape[0] and 0<=col<dem.shape[1]:
-                    z,s=float(dem[row,col]),float(slope[row,col])
-                    if math.isfinite(z):n["elevation_m"]=z
-                    if math.isfinite(s):n["terrain_slope_deg"]=s
+            dem,slope,tr,terrain_layer,terrain_missing,coverage,hillshade=self._terrain(folder,bounds,extent)
+            if dem is not None:
+                inverse=~tr
+                for n in nodes.values():
+                    col,row=inverse*(n["x"],n["y"]);row,col=math.floor(row),math.floor(col)
+                    if 0<=row<dem.shape[0] and 0<=col<dem.shape[1]:
+                        z,s=float(dem[row,col]),float(slope[row,col])
+                        if math.isfinite(z):n["elevation_m"]=z
+                        if math.isfinite(s):n["terrain_slope_deg"]=s
         except Exception as exc:
             terrain_error=f"표고자료 미확보: {type(exc).__name__}: {exc}"
         W=nx.Graph();V=nx.DiGraph();road_features=[]
@@ -417,7 +697,10 @@ class NationalGISManager:
         def add_poi(osm_id,tags,geometry,center):
             if not extent.covers(Point(*TO_XY.transform(center.x,center.y))):return
             poi_name=tags.get("name","")
-            is_station=tags.get("railway")=="station" or tags.get("public_transport")=="station"
+            rail_modes = {"train", "subway", "light_rail", "monorail", "tram"}
+            is_station = tags.get("railway") in {"station", "halt"} or (
+                tags.get("public_transport") == "station"
+                and (tags.get("station") in rail_modes or any(tags.get(mode) == "yes" for mode in rail_modes)))
             if is_station and poi_name:
                 nid,snap=nearest(center.x,center.y)
                 station_objects.append(dict(id=f"station_{osm_id}",name=poi_name,lon=center.x,lat=center.y,node_id=nid,snap_m=round(snap,1),type="station",osm_id=osm_id))
@@ -520,20 +803,22 @@ class NationalGISManager:
         sources=[dict(name="실제 도로·보행로·건물·시설",publisher="OpenStreetMap contributors",url="https://www.openstreetmap.org/copyright",method="공식 Map API 영역 분할·원본 XML 영속 캐시",retrieved="2026-11-03",license="ODbL")]
         if hillshade:sources.append(dict(name="실제 표고·지형경사",publisher="Mapzen Terrain Tiles / USGS",url="https://registry.opendata.aws/terrain-tiles/",method="Terrarium z12 DEM → EPSG:5179 30m 격자",retrieved="2026-11-03"))
         network_stats=dict(walk_nodes=len(W),walk_edges=W.number_of_edges(),drive_nodes=len(V),drive_edges=V.number_of_edges(),candidate_count=len(candidates),demand_count=len(demand),area=name,distance_crs="EPSG:5179",graph_direction="보행 양방향, 차량 OSM 일방통행 반영")
-        layers=dict(district=fc([feat(mapping(ll_extent),dict(name=name+" 조사범위",kind="study_extent",radius_m=radius,boundary_verified=False))]),
-                    dongs=fc(),prices=fc(),terrain=terrain_layer,roads=fc(road_features),stations=fc([feat({"type":"Point","coordinates":[s["lon"],s["lat"]]},s) for s in stations]),buildings=fc(buildings),landmarks=fc(landmarks),roadlabels=fc(roadlabels))
+        layers=dict(district=fc(),dongs=fc(),prices=fc(),terrain=terrain_layer,terrain_missing=terrain_missing,
+                    roads=fc(road_features),stations=fc([feat({"type":"Point","coordinates":[s["lon"],s["lat"]]},s) for s in stations]),buildings=fc(buildings),landmarks=fc(landmarks),roadlabels=fc(roadlabels))
         from shapely.geometry import shape
         layers["landmarklabels"]=fc([feat(mapping(shape(l["geometry"]).representative_point()),{**l["properties"],"label_priority":1 if l["properties"]["kind"]=="hospital" else 3}) for l in landmarks])
-        availability=dict(roads=True,buildings=bool(buildings),stations=bool(stations),terrain=bool(hillshade),social=False,prices=False,administrative_boundary=False)
+        availability=dict(roads=True,buildings=bool(buildings),stations=bool(stations),terrain=bool(terrain_layer["features"]),social=False,prices=False,administrative_boundary=False)
         data_status=dict(roads="loaded",buildings="loaded" if buildings else "not_observed",stations="loaded" if stations else "not_observed",terrain="loaded" if hillshade else "unavailable",social="not_loaded",prices="not_loaded",administrative_boundary="study_extent_only")
         origins=[{k:v for k,v in d.items() if k in {"id","name","lon","lat","node_id"}} for d in demand[:3]]
         bootstrap=dict(area_id=area_id,area_name=name,region_name=name,region_code=region_code,layers=layers,hubs=candidates,candidates=candidates,
                        demand_points=demand,origins=origins,destinations=destinations,projectcenter=[lat,lon],center=[lat,lon],bounds=[[bounds[1],bounds[0]],[bounds[3],bounds[2]]],
                        graph_coverage_bbox=bounds,radius_m=radius,sources=sources,assumptions=assumptions,network_stats=network_stats,availability=availability,data_status=data_status)
+        self._set_extent(bootstrap, lat, lon, radius)
         if hillshade:bootstrap["hillshade"]=hillshade
+        if coverage:bootstrap["terrain_coverage"]=coverage
         context=dict(area_id=area_id,candidates=candidates,demand_points=demand,distance_matrix_m=matrix,wheelchair_distance_matrix_m=wmatrix,
                      candidate_routes=routes,wheelchair_candidate_routes=wroutes,assumptions=assumptions,sources=sources,network_stats=network_stats,
-                     availability=availability,metric_availability=dict(social=False,price=False,slope=bool(hillshade),station=bool(connected_stations),vehicle=True),
+                     availability=availability,metric_availability=dict(social=False,price=False,slope=bool(terrain_layer["features"]),station=bool(connected_stations),vehicle=True),
                      scope="실제 도로 노드의 시나리오 표본; 실제 수혜인구 또는 공실 건물의 위치가 아님")
         for layer_name,layer in layers.items():write_json(folder/f"{layer_name}.geojson",layer)
         write_json(folder/"candidate_context.json",context)
@@ -542,7 +827,7 @@ class NationalGISManager:
                    extent_kind="projected_square_not_administrative_boundary",analysis_crs="EPSG:5179",output_crs="EPSG:4326",network_stats=network_stats,
                    raw_osm_parts=len(paths),raw_osm_nodes=len(nodes),raw_osm_ways=len(ways),buildings=len(buildings),landmarks=len(landmarks),stations=len(stations),
                    layer_counts={k:len(v["features"]) for k,v in layers.items()},availability=availability,data_status=data_status,sources=sources,limitations=assumptions,
-                   preparation_seconds=round(time.monotonic()-started,2),terrain_error=terrain_error))
+                   preparation_seconds=round(time.monotonic()-started,2),terrain_error=terrain_error,terrain_coverage=coverage))
         # Completion marker is written last, so incomplete acquisition is never presented as ready.
         write_json(folder/"bootstrap.json",bootstrap)
 

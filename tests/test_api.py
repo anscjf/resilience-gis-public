@@ -38,7 +38,7 @@ class APIContractTests(unittest.TestCase):
         self.assertLessEqual(metrics['covered_sample_points'],metrics['total_sample_points'])
 
     def test_request_errors_are_visible(self):
-        for payload in [{'hub_count':4},{'radius_m':0},{'algorithm':'invented'},
+        for payload in [{'hub_count':11},{'radius_m':0},{'algorithm':'invented'},
                         {'weights':dict.fromkeys(['demand','access_gap','slope','price','vehicle'],0)}]:
             with self.subTest(payload=payload):
                 self.assertEqual(self.client.post('/api/optimize',json=payload).status_code,422)

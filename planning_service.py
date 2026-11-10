@@ -11,19 +11,22 @@ from copy import deepcopy
 import itertools
 import json
 import math
-from pathlib import Path
 import threading
+import weakref
 
 import networkx as nx
 import numpy as np
 from scipy.spatial import cKDTree
 
+from ai_engine import (DEFAULT_WEIGHTS, EXACT_COMBINATION_LIMIT, MAX_HUB_COUNT, NoObservedCriteriaError,
+                       combination_batches, greedy_swap_site_sets)
 from climate_accessibility import build_time_graph
 from urban_support_data import get_support_layers
 
 
 KEYS = ('demand', 'access_gap', 'slope', 'price', 'vehicle')
 NAMES = {'normal': '평상시', 'heat': '폭염 속도 조건', 'ice': '결빙 경로 조건'}
+ROBUST_FORMULA = '동일 거점 조합의 세 기후조건별 가중 표본 도달률 중 최솟값을 최대화'
 
 
 def _features(value):
@@ -41,6 +44,7 @@ def _fc(features=()):
 class PlanningService:
     def __init__(self):
         self._cache = OrderedDict()
+        self._time_cache = OrderedDict()
         self._lock = threading.RLock()
 
     @staticmethod
@@ -55,14 +59,20 @@ class PlanningService:
             'ice_restriction', 'ice_slope_threshold_deg', 'ice_north_halfwidth_deg',
             'ice_missing_aspect_policy', 'max_abs_grade') if key in payload}
 
+    def _network_key(self, gis, payload):
+        return (weakref.ref(gis), payload.get('condition', 'normal'), payload.get('mobility', 'standard'),
+                json.dumps(self._settings(payload), sort_keys=True))
+
     def _network(self, gis, payload, support, raw):
         settings = self._settings(payload)
-        key = (id(gis), payload.get('condition', 'normal'), payload.get('mobility', 'standard'),
-               json.dumps(settings, sort_keys=True))
+        key = self._network_key(gis, payload)
         with self._lock:
             if key in self._cache:
                 self._cache.move_to_end(key)
                 return self._cache[key]
+            # Only one heavy directed network is retained on the public tier.
+            # The small scenario matrices remain available in _time_cache.
+            self._cache.clear()
             base = gis.walk.copy()
             for feature in _features(support.get('layers', {}).get('terrain_aspect')):
                 p = feature.get('properties', {})
@@ -78,7 +88,7 @@ class PlanningService:
                                                mobility=payload.get('mobility', 'standard'), settings=settings)
             # Ordinary distance reach does not need DEM observations. Preserve
             # mapped links with missing elevation; report their time as missing.
-            distance_graph = (base if payload.get('condition', 'normal') == 'normal'
+            distance_graph = (gis.walk if payload.get('condition', 'normal') == 'normal'
                               and payload.get('mobility', 'standard') == 'standard' else graph)
             demands, candidates = raw['demand_points'], raw['candidates']
             time_rows, distance_rows, time_paths = [], [], {}
@@ -144,9 +154,135 @@ class PlanningService:
                       'heat_times': heat_times, 'cold_times': cold_times,
                       'facility_nodes': {'combined': transit_n, 'rail': rail_n, 'heat': heat_n, 'cold': cold_n}}
             self._cache[key] = result
-            while len(self._cache) > 2:
-                self._cache.popitem(last=False)
+            # Keep time matrices available after a graph leaves the cache.
+            self._time_cache[key] = result['time']
+            self._time_cache.move_to_end(key)
+            while len(self._time_cache) > 9:
+                self._time_cache.popitem(last=False)
             return result
+
+    def _scenario_times(self, gis, payload, support, raw):
+        display_condition = payload.get('condition', 'normal')
+        order = [condition for condition in NAMES if condition != display_condition] + [display_condition]
+        matrices = {}
+        for condition in order:
+            scenario = {**payload, 'condition': condition}
+            key = self._network_key(gis, scenario)
+            matrix = self._time_cache.get(key)
+            if matrix is None:
+                matrix = self._network(gis, scenario, support, raw)['time']
+            else:
+                self._time_cache.move_to_end(key)
+            matrices[condition] = matrix
+        return matrices
+
+    @staticmethod
+    def _combination_count(candidate_count, hub_count):
+        upper = min(MAX_HUB_COUNT, candidate_count)
+        if not 1 <= hub_count <= upper:
+            raise ValueError(f'이 영역의 거점 수는 실제 후보 {candidate_count}개 중 최대 {upper}개입니다.')
+        return math.comb(candidate_count, hub_count)
+
+    def _search_sets(self, ordered_columns, hub_count, score_batch, chunk_size):
+        total = self._combination_count(len(ordered_columns), hub_count)
+        verified = total <= EXACT_COMBINATION_LIMIT
+        if verified:
+            batches = combination_batches(itertools.combinations(ordered_columns, hub_count), chunk_size)
+            entries = ((columns, metrics) for batch in batches
+                       for columns, metrics in zip(batch, score_batch(batch)))
+        else:
+            _, checked = greedy_swap_site_sets(ordered_columns, hub_count, score_batch, chunk_size)
+            entries = checked.items()
+
+        priority = {candidate: i for i, candidate in enumerate(ordered_columns)}
+        best_rank = best_columns = None
+        tied_best_count = checked_count = 0
+        total_score = 0.0
+        for columns, metrics in entries:
+            rank = (*metrics, tuple(-priority[i] for i in columns))
+            if best_rank is None or rank[0] > best_rank[0]:
+                tied_best_count = 1
+            elif rank[0] == best_rank[0]:
+                tied_best_count += 1
+            if best_rank is None or rank > best_rank:
+                best_rank, best_columns = rank, columns
+            checked_count += 1
+            total_score += rank[0]
+        search = {'combinations_total': total, 'combinations_checked': checked_count,
+                  'algorithm': 'exact' if verified else 'greedy_swap', 'verified': verified,
+                  'tied_best_count': tied_best_count if verified else None,
+                  'tied_best_checked_count': tied_best_count}
+        return best_columns, search, total_score / checked_count
+
+    @staticmethod
+    def _covered_by_sets(reach, combinations):
+        covered = reach[combinations[:, 0]]
+        for column in combinations.T[1:]:
+            np.logical_or(covered, reach[column], out=covered)
+        return covered
+
+    def _fixed_site_comparison(self, context, time_matrices, threshold, hub_count, benchmarks=()):
+        candidate_ids = [candidate['id'] for candidate in context['candidates']]
+        weights = context['demand_weights']
+        weight_total = float(weights.sum())
+        reach = {condition: (time_matrices[condition].T <= threshold) for condition in NAMES}
+
+        def worst_weighted_mass(combinations):
+            return np.minimum.reduce([
+                (self._covered_by_sets(mask, combinations) * weights).sum(axis=1)
+                for mask in reach.values()
+            ])
+
+        # ID order gives equal objective values a stable tie-break even when
+        # the source candidates arrive in a different order.
+        ordered_columns = tuple(sorted(range(len(candidate_ids)), key=lambda i: str(candidate_ids[i])))
+        chunk_size = max(1, min(2048, 262_144 // len(weights)))
+        def score_batch(batch):
+            return ((float(value),) for value in worst_weighted_mass(np.asarray(batch, dtype=int)))
+
+        best_columns, search, mean_value = self._search_sets(ordered_columns, hub_count, score_batch, chunk_size)
+
+        def row(row_id, name, columns):
+            scenarios = {}
+            for condition, mask in reach.items():
+                covered = self._covered_by_sets(mask, np.asarray([columns], dtype=int))[0]
+                scenarios[condition] = {
+                    'covered_sample_points': int(covered.sum()),
+                    'total_sample_points': len(weights),
+                    'sample_coverage_pct': 100 * float(covered.mean()),
+                    'weighted_coverage_pct': 100 * float((covered * weights).sum()) / weight_total,
+                }
+            worst = min(value['weighted_coverage_pct'] for value in scenarios.values())
+            return {'id': row_id, 'name': name, 'selected_ids': [candidate_ids[i] for i in columns],
+                    'scenarios': scenarios, 'worst_weighted_coverage_pct': worst,
+                    'worst_conditions': [condition for condition, value in scenarios.items()
+                                         if value['weighted_coverage_pct'] == worst]}
+
+        index = {candidate_id: i for i, candidate_id in enumerate(candidate_ids)}
+        rows = [row(row_id, name, tuple(index[candidate_id] for candidate_id in selected))
+                for row_id, name, selected in benchmarks]
+        robust_row = row('robust', '강건 고정', best_columns)
+        rows.append(robust_row)
+        metadata = {
+            **search, 'threshold_min': threshold,
+            'total_sample_points': len(weights), 'demand_mode': context['demand_mode'],
+            'demand_weight_basis': context.get('demand_weight_basis', {}),
+            'available_social_metrics': context['available_social_metrics'],
+            'missing_social_metrics': context['missing_social_metrics'],
+            'weight_total': weight_total,
+            'objective': 'maximin_weighted_sample_coverage',
+            'formula': ROBUST_FORMULA, 'conditions': list(NAMES),
+            'tie_break': 'lexicographic_candidate_ids',
+        }
+        if benchmarks:
+            metadata['gain_vs_normal_pp'] = (
+                robust_row['worst_weighted_coverage_pct'] - rows[0]['worst_weighted_coverage_pct'])
+        single_scores = np.empty(len(candidate_ids), dtype=float)
+        for start in range(0, len(candidate_ids), chunk_size):
+            stop = min(start + chunk_size, len(candidate_ids))
+            single_scores[start:stop] = worst_weighted_mass(np.arange(start, stop).reshape(-1, 1)) / weight_total
+        mean_score_pct = 100 * mean_value / weight_total
+        return {'rows': rows, **metadata}, single_scores, mean_score_pct
 
     @staticmethod
     def _score_sets(c, matrix, threshold, combinations):
@@ -164,9 +300,15 @@ class PlanningService:
         total_q = (q[:, None] * covered).sum(axis=0)
         sums = (np.where(covered, nearest, 0) * q[:, None]).sum(axis=0)
         means = np.divide(sums, total_q, out=np.full(len(combinations), np.inf), where=total_q > 0)
-        best = max(range(len(combinations)), key=lambda i: (float(scores[i]), int(counts[i]),
-                   -float(means[i]), tuple(-int(j) for j in combinations[i])))
-        return best, scores, counts, comp
+        return scores, counts, means, comp
+
+    def _scenario_selection(self, context, matrix, threshold, hub_count):
+        def score_batch(batch):
+            scores, counts, means, _ = self._score_sets(context, matrix, threshold, np.asarray(batch, dtype=int))
+            return ((float(score), int(count), -float(mean)) for score, count, mean in zip(scores, counts, means))
+
+        chunk_size = max(1, min(2048, 262_144 // (matrix.shape[0] * hub_count)))
+        return self._search_sets(tuple(range(matrix.shape[1])), hub_count, score_batch, chunk_size)
 
     def optimize(self, gis, ai, payload):
         with self._lock:
@@ -175,15 +317,27 @@ class PlanningService:
     def _optimize(self, gis, ai, payload):
         area = payload.get('area_id', 'dongjak')
         support = self.support(gis, area)
+        strategy = payload.get('selection_strategy', 'scenario')
+        is_robust = strategy == 'robust'
         # Reuse only observed demand and site qualities. Costs below are evaluated
         # separately in their explicit unit; no minute values enter metre fields.
-        base_payload = {key: payload[key] for key in ('area_id', 'weights') if key in payload}
-        base_payload['condition'] = 'normal'; base_payload['mobility'] = 'standard'
-        c = ai._prepare_context(base_payload)
+        # Load observations before applying request weights. A regional area
+        # may lack the legacy rail-buffer measure but have a valid time-based
+        # transit gap after its bus stops have been matched to the walk graph.
+        demand_only = {key: float(key == 'demand') for key in KEYS}
+        requested_weights = {**DEFAULT_WEIGHTS, **(payload.get('weights') or {})}
+        c = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard', 'weights': demand_only})
         raw = c['raw']; demands, candidates = c['demands'], c['candidates']
-        network = self._network(gis, payload, support, raw)
-        mode = payload.get('travel_mode', 'time')
+        m = len(candidates); k = int(payload.get('hub_count', 1))
+        self._combination_count(m, k)
+        mode = 'time' if is_robust else payload.get('travel_mode', 'time')
         threshold = float(payload.get('threshold_min', 10) if mode == 'time' else payload.get('radius_m', 500))
+        robust = None
+        if is_robust:
+            time_matrices = self._scenario_times(gis, payload, support, raw)
+            fixed, robust_single_scores, robust_mean = self._fixed_site_comparison(c, time_matrices, threshold, k)
+            robust = {**fixed.pop('rows')[0], **fixed}
+        network = self._network(gis, payload, support, raw)
         matrix = network['time' if mode == 'time' else 'distance']
         transit_mode = payload.get('transit_mode', 'rail')
         transit_times = network['transit_times' if transit_mode == 'combined' else 'rail_times']
@@ -201,28 +355,40 @@ class PlanningService:
                 gap_label = f'역·버스정류소 {cutoff:g}분 보행망 공백'
             else:
                 c['excluded_criteria']['access_gap'] = '해당 지역 버스정류소 자료 미확보'
-        active = {key: (0 if key in c['excluded_criteria'] else c['requested_weights'][key]) for key in KEYS}
+        configured_weights = demand_only if is_robust else requested_weights
+        active = {key: (0 if key in c['excluded_criteria'] else configured_weights[key]) for key in KEYS}
         total = sum(active.values())
         if total <= 0:
-            raise ValueError('확보된 자료의 평가 비중을 한 항목 이상 설정하세요.')
+            raise NoObservedCriteriaError('확보된 자료의 평가 비중을 한 항목 이상 설정하세요.')
         c['weights'] = {key: value / total for key, value in active.items()}
         for key in KEYS:
             c['criterion_availability'][key].update(available=key not in c['excluded_criteria'],
-                used=active[key] > 0, effective_weight=c['weights'][key], reason=c['excluded_criteria'].get(key))
+                used=active[key] > 0, effective_weight=c['weights'][key], requested_weight=requested_weights[key],
+                reason=c['excluded_criteria'].get(key))
         c['criterion_availability']['access_gap']['label'] = gap_label
-        m = len(candidates); k = int(payload.get('hub_count', 1))
-        if not 1 <= k <= min(3, m):
-            raise ValueError('거점 수를 확인하세요.')
-        if math.comb(m, k) > 50000:
-            raise ValueError('시간 기반 전수 비교는 50,000조합 이하에서 지원합니다.')
-        combinations = np.asarray(list(itertools.combinations(range(m), k)), dtype=int)
-        best, scores, _, components = self._score_sets(c, matrix, threshold, combinations)
-        chosen = combinations[best]; chosen_ids = [candidates[j]['id'] for j in chosen]
+        if robust is not None:
+            columns = {candidate['id']: i for i, candidate in enumerate(candidates)}
+            selected_columns = tuple(columns[candidate_id] for candidate_id in robust['selected_ids'])
+            search = {key: robust[key] for key in ('algorithm', 'verified', 'combinations_total', 'combinations_checked',
+                                                  'tied_best_count', 'tied_best_checked_count')}
+            mean_score = robust_mean
+        else:
+            selected_columns, search, mean_value = self._scenario_selection(c, matrix, threshold, k)
+            mean_score = 100 * mean_value
+        chosen = np.asarray(selected_columns, dtype=int)
+        chosen_ids = [candidates[j]['id'] for j in chosen]
+        scores, _, _, components = self._score_sets(c, matrix, threshold, chosen.reshape(1, -1))
+        best_score = robust['worst_weighted_coverage_pct'] if robust is not None else 100 * float(scores[0])
+        objective_score = best_score if robust is not None else round(best_score, 6)
         nearest = matrix[:, chosen].min(axis=1); covered = nearest <= threshold
         assignment = np.argmin(matrix[:, chosen], axis=1)
-        singles = np.arange(m).reshape(-1, 1)
-        _, single_scores, single_counts, _ = self._score_sets(c, matrix, threshold, singles)
-        ranking = sorted(range(m), key=lambda j: (-single_scores[j], -single_counts[j], j))
+        if robust is not None:
+            single_scores = robust_single_scores
+            ranking = sorted(range(m), key=lambda j: (-single_scores[j], str(candidates[j]['id'])))
+        else:
+            singles = np.arange(m).reshape(-1, 1)
+            single_scores, single_counts, _, _ = self._score_sets(c, matrix, threshold, singles)
+            ranking = sorted(range(m), key=lambda j: (-single_scores[j], -single_counts[j], j))
         ranks = {j: i + 1 for i, j in enumerate(ranking)}
         all_candidates = []
         for j, candidate in enumerate(candidates):
@@ -276,25 +442,36 @@ class PlanningService:
             blocked.append({'type': 'Feature', 'geometry': {'type': 'LineString', 'coordinates':
                 [[n1['lon'], n1['lat']], [n2['lon'], n2['lat']]]}, 'properties': {'reason': '설정한 이동·기후 경로 조건'}})
         unit = 'min' if mode == 'time' else 'm'
-        validation = {'verified': True, 'combinations_total': len(combinations), 'combinations_checked': len(combinations),
-                      'algorithm': 'exact', 'requested_algorithm': payload.get('algorithm', 'exact')}
+        price_scope = {'county': '시군구', 'legal_dong': '법정동'}.get(c['price_weight_basis']['source_granularity'], '지역')
+        validation = {**search, 'requested_algorithm': payload.get('algorithm', 'exact')}
         assumptions = list(network['metadata'].get('assumptions', [])) + [
             '시설 접근시간은 표본 도로노드에서 시설 대표좌표의 최근접 보행노드까지 계산한다(스냅 200m 이내).',
             '시설 대표좌표와 스냅된 도로노드 사이의 접속시간은 포함하지 않으므로 실제 출입구까지의 도착시간이 아니다.',
             '버스·쉼터 위치는 공개 자료의 지정 위치이며 실제 운행 간격·잔여좌석·당일 개방 및 이용자격을 보장하지 않는다.',
             '쉼터 최근접 시간은 지정 위치까지의 거리 참고이며 누구나 입실할 수 있는 보호권역으로 해석하지 않는다.',
             '도달률의 분모는 주거도로 출발 표본점이며 실제 주민 수나 인구 도달률이 아니다.',
-            '가격은 법정동 아파트 매매 중위 단위가격의 역방향 상대점수이며 실제 유휴공간 임대료·소득을 뜻하지 않는다.']
+            f'가격은 {price_scope} 아파트 매매 중위 단위가격의 역방향 상대점수이며 실제 유휴공간 임대료·소득을 뜻하지 않는다.']
         assumptions.extend(support.get('metadata', {}).get('limitations', []))
+        if not search['verified']:
+            assumptions.append('조합이 50,000개를 넘어 순차 추가 후 한 자리씩 교체하여 개선한 탐색 결과다.')
+        if c['demand_mode'] == 'county_weighted':
+            assumptions.append('같은 연도와 출처의 시군구 지표로 표본을 가중하며, 같은 시군구의 표본에는 동일한 배율을 적용한다.')
+        if robust is not None:
+            validation.update(objective=robust['objective'], conditions=robust['conditions'],
+                              tied_best_count=robust['tied_best_count'])
+            assumptions.append('거점은 세 기후조건에 고정한다. 지도와 경로의 도달수는 현재 표시 기후조건에서 계산한다.')
+            assumptions.append('강건 목적함수에는 복합평가 비중을 적용하지 않으며, 도달률에 동일한 출발 표본 가중치를 사용한다.')
         return {
             'selected': [all_candidates[j] for j in chosen], 'candidates': all_candidates, 'selected_ids': chosen_ids,
-            'objective_score': round(100 * float(scores[best]), 6),
-            'component_scores': {key: round(100 * float(values[best]), 6) if key not in c['excluded_criteria'] else None for key, values in components.items()},
-            'weighted_contributions': {key: 100 * c['weights'][key] * float(components[key][best]) for key in KEYS},
-            'weights': c['weights'], 'effective_weights': c['weights'], 'requested_weights': c['requested_weights'],
+            'objective_score': objective_score,
+            'component_scores': {key: round(100 * float(values[0]), 6) if key not in c['excluded_criteria'] else None for key, values in components.items()},
+            'weighted_contributions': {key: 100 * c['weights'][key] * float(components[key][0]) for key in KEYS},
+            'weights': c['weights'], 'effective_weights': c['weights'], 'requested_weights': requested_weights,
             'criterion_availability': c['criterion_availability'], 'excluded_criteria': c['excluded_criteria'],
-            'demand_mode': c['demand_mode'], 'validation': validation,
-            'history': [{'generation': 0, 'best': 100 * float(scores[best]), 'mean': 100 * float(scores.mean())}],
+            'demand_mode': c['demand_mode'], 'demand_weight_basis': c['demand_weight_basis'],
+            'price_weight_basis': c['price_weight_basis'], 'validation': validation,
+            'history': [{'generation': 0, 'best': best_score, 'mean': mean_score}],
+            **({'robust': robust} if robust is not None else {}),
             'travel_mode': mode, 'threshold_min': payload.get('threshold_min', 10),
             'coverage': _fc(origin_features), 'connections': _fc(connections),
             'analysis_layers': {'origins': _fc(origin_features), 'restricted_edges': _fc(blocked)},
@@ -306,18 +483,24 @@ class PlanningService:
                 'mean_covered_time_min': float(np.mean(assigned_times)) if assigned_times else None,
                 'mean_covered_network_distance_m': float(np.mean(assigned_lengths)) if assigned_lengths else None},
             'summary': f'{m}개 후보 중 {k}개 · 출발 표본 {len(demands)}개 중 {int(covered.sum())}개 · {threshold:g}{"분" if unit == "min" else "m"}',
-            'method': {'algorithm': 'exact', 'unit': unit, 'scope': '현재 후보집합의 복합가중 최대커버링형 입지–배분',
+            'method': {'algorithm': search['algorithm'], 'unit': unit, 'selection_strategy': strategy,
+                'scope': ('세 기후조건을 고려한 연중 고정 강건입지' if is_robust
+                          else '현재 후보집합의 복합가중 최대커버링형 입지–배분'),
                 'reach_threshold': threshold, 'condition': payload.get('condition', 'normal'),
+                'demand_weight_basis': c['demand_weight_basis'],
+                'price_weight_basis': c['price_weight_basis'],
                 'mobility': payload.get('mobility', 'standard'), 'settings': network['metadata'].get('settings', self._settings(payload)),
                 'transit_mode': transit_mode, 'access_gap_definition': gap_label,
                 'facility_reference': 'nearest_graph_node_within_200m_without_connector_time',
-                'formula': '표본별 가장 가까운 선정 거점에 한 번 배분한 도달편익과 거점 적합도의 가중합',
+                'formula': (ROBUST_FORMULA if is_robust
+                            else '표본별 가장 가까운 선정 거점에 한 번 배분한 도달편익과 거점 적합도의 가중합'),
+                **({'component_score_scope': 'current_display_condition_diagnostics'} if is_robust else {}),
                 'sampling': '주거도로 노드의 공간분산 출발 표본, 기본 가중치 1; 개인·가구 인구배분 없음',
                 'model_reference': network['metadata'].get('method', {}),
                 'non_discriminating_criteria': [key for key, values in (
                     ('slope', c['slope_quality']), ('price', c['price_quality']),
                     ('vehicle', c['vehicle_quality'])) if np.ptp(values) == 0],
-                'price_direction': '관측된 법정동 아파트 단위가격이 낮을수록 상대점수 높음; 임대료 추정 아님'},
+                'price_direction': f'관측된 {price_scope} 아파트 단위가격이 낮을수록 상대점수가 높음'},
             'data_quality': network['metadata'].get('data_quality', {}),
             'network_stats': raw.get('network_stats', {}), 'assumptions': assumptions,
             'sources': list(raw.get('sources', [])) + list(support.get('sources', []))}
@@ -325,20 +508,29 @@ class PlanningService:
     @staticmethod
     def _row(name, result, **extra):
         m = result['coverage_metrics']
+        search = {key: result['validation'][key] for key in ('algorithm', 'verified', 'combinations_total', 'combinations_checked')}
         return {'name': name, 'selected_ids': result['selected_ids'], 'objective_score': result['objective_score'],
                 'covered_sample_points': m['covered_sample_points'], 'total_sample_points': m['total_sample_points'],
                 'coverage_pct': m['sample_coverage_pct'], 'mean_covered_time_min': m.get('mean_covered_time_min'),
-                'unreachable_sample_points': m.get('unreachable_sample_points'), **extra}
+                'unreachable_sample_points': m.get('unreachable_sample_points'), **search, **extra}
 
     def compare(self, gis, ai, payload):
         with self._lock:
-            base = {**payload, 'travel_mode': 'time'}
+            base = {**payload, 'travel_mode': 'time', 'selection_strategy': 'scenario'}
             scenarios = []
-            for condition in ['normal', 'heat', 'ice']:
+            for condition in NAMES:
                 result = self._optimize(gis, ai, {**base, 'condition': condition})
                 scenarios.append(self._row(NAMES[condition], result, condition=condition,
                                            settings=result['method']['settings']))
-            baseline = self._optimize(gis, ai, base)
+                if condition == base.get('condition', 'normal'):
+                    baseline = result
+            area = base.get('area_id', 'dongjak')
+            context = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard'})
+            time_matrices = self._scenario_times(gis, base, self.support(gis, area), context['raw'])
+            benchmarks = [('normal_fixed', '평상시 선정 고정', scenarios[0]['selected_ids']),
+                          ('ice_fixed', '결빙 선정 고정', scenarios[2]['selected_ids'])]
+            fixed, _, _ = self._fixed_site_comparison(context, time_matrices, float(base.get('threshold_min', 10)),
+                                                       int(base.get('hub_count', 1)), benchmarks)
             presets = [('현재 비중', payload.get('weights') or dict(demand=.4, access_gap=.3, slope=.2, price=.1, vehicle=0)),
                        ('수요 우선', dict(demand=.7, access_gap=.15, slope=.1, price=.05, vehicle=0)),
                        ('교통 공백 우선', dict(demand=.3, access_gap=.5, slope=.15, price=.05, vehicle=0)),
@@ -349,12 +541,23 @@ class PlanningService:
                 result = self._optimize(gis, ai, {**base, 'weights': weights})
                 sensitivity.append(self._row(name, result, weights=result['effective_weights'],
                     changed_hubs=len(set(baseline['selected_ids']) - set(result['selected_ids']))))
-            legacy = ai.optimize({key: payload[key] for key in ('area_id', 'hub_count', 'radius_m', 'weights') if key in payload} | {'algorithm': 'exact'})
+            legacy_name = f'기존 거리 {payload.get("radius_m", 500):g}m · 역 면적공백'
+            try:
+                legacy = ai.optimize({key: payload[key] for key in ('area_id', 'hub_count', 'radius_m', 'weights') if key in payload} | {'algorithm': 'exact'})
+                legacy_row = self._row(legacy_name, legacy)
+            except NoObservedCriteriaError:
+                legacy_row = {'name': legacy_name + ' · 자료 미확보', 'available': False, 'selected_ids': [],
+                              'objective_score': None, 'covered_sample_points': None,
+                              'total_sample_points': fixed['total_sample_points'], 'coverage_pct': None,
+                              'mean_covered_time_min': None, 'unreachable_sample_points': None,
+                              'algorithm': None, 'verified': False, 'combinations_total': fixed['combinations_total'],
+                              'combinations_checked': 0}
             matched_distance = self._optimize(gis, ai, {**base, 'travel_mode': 'distance'})
-            distance_comparison = [self._row(f'기존 거리 {payload.get("radius_m", 500):g}m · 역 면적공백', legacy),
+            distance_comparison = [legacy_row,
                                    self._row(f'현재 조건 거리 {payload.get("radius_m", 500):g}m', matched_distance),
                                    self._row(f'현재 조건 경사 보정 {payload.get("threshold_min", 10):g}분', baseline)]
             return {'scenario_comparison': scenarios, 'sensitivity': sensitivity, 'distance_comparison': distance_comparison,
+                    'fixed_site_comparison': fixed,
                     'method': baseline['method'], 'conditions': payload,
                     'assumptions': baseline['assumptions'] + ['거리 기준과 시간 기준은 서로 다른 임계조건의 비교이며 정확도 향상률이 아니다.',
                         '기존 거리 행은 종전 역 500m 면적공백 기준이다. 현재 조건 두 행은 교통공백·비중을 고정해 비교한다.',

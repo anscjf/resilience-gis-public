@@ -43,6 +43,8 @@ def preflight() -> Any:
     gis, ai = application.engines()
     if gis is None or ai is None:
         raise RuntimeError("GIS and analysis engines must both initialize.")
+    application.planning()
+    importlib.import_module("national_stats")
     # National GIS and geocoding caches are written below this directory.
     # The temporary probe is removed immediately, including on failure.
     with tempfile.TemporaryFile(prefix=".deploy-write-check-", dir=ROOT / "data") as probe:
@@ -61,6 +63,7 @@ def healthcheck(port: int) -> int:
             body = json.load(response)
             if (response.status != 200 or body.get("status") != "ok"
                     or body.get("app_id") != "climategis-studio"
+                    or body.get("ui_profile") != "public"
                     or body.get("engine_error") is not None):
                 return 1
     except Exception:

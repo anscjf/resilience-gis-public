@@ -1,13 +1,16 @@
 """Check the added model through the same API used by the existing screen."""
-import json
 from pathlib import Path
+import math
 import sys
 import unittest
+
+import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from fastapi.testclient import TestClient
 from app import app
+from planning_service import PlanningService
 
 
 class PlanningAPIContractTests(unittest.TestCase):
@@ -22,6 +25,19 @@ class PlanningAPIContractTests(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.client_context.__exit__(None, None, None)
+
+    def test_public_launch_profile_and_favicon(self):
+        health = self.client.get('/api/health')
+        self.assertEqual(health.status_code, 200)
+        self.assertEqual(health.json()['ui_profile'], 'public')
+        self.assertIn('multi_hub_selection', health.json()['features'])
+        self.assertIn('robust_fixed_sites', health.json()['features'])
+        favicon = self.client.get('/favicon.ico')
+        if (ROOT / 'static/favicon.svg').is_file():
+            self.assertEqual(favicon.status_code, 200)
+        else:
+            self.assertEqual(favicon.status_code, 204)
+            self.assertEqual(favicon.content, b'')
 
     def test_legacy_default_remains_unchanged_and_missing_is_not_zero(self):
         legacy = self.client.post('/api/optimize', json={'hub_count': 3, 'algorithm': 'exact'}).json()
@@ -47,7 +63,7 @@ class PlanningAPIContractTests(unittest.TestCase):
         self.assertGreater(result['data_quality']['excluded_arcs_by_reason']['missing_elevation'], 0)
 
     def test_comparison_reports_reselected_scenarios_and_real_sensitivity(self):
-        response = self.client.post('/api/planning/compare', json=self.payload)
+        response = self.client.post('/api/planning/compare', json={**self.payload, 'selection_strategy': 'robust'})
         self.assertEqual(response.status_code, 200, response.text[:200])
         result = response.json()
         self.assertEqual([r['covered_sample_points'] for r in result['scenario_comparison']], [10, 9, 8])
@@ -55,10 +71,146 @@ class PlanningAPIContractTests(unittest.TestCase):
         self.assertEqual(len(result['distance_comparison']), 3)
         self.assertNotEqual(result['scenario_comparison'][0]['selected_ids'], result['scenario_comparison'][2]['selected_ids'])
         self.assertEqual(result['scenario_comparison'][1]['settings']['heat_speed_factor'], .8)
+        fixed = result['fixed_site_comparison']
+        self.assertEqual(fixed['combinations_checked'], 3276)
+        self.assertEqual(fixed['combinations_total'], 3276)
+        self.assertTrue(fixed['verified'])
+        self.assertEqual(fixed['algorithm'], 'exact')
+        self.assertEqual(fixed['threshold_min'], 10)
+        self.assertEqual(fixed['total_sample_points'], 24)
+        self.assertEqual(fixed['demand_mode'], 'social_weighted')
+        self.assertAlmostEqual(fixed['weight_total'], 32.508024366347364)
+        self.assertEqual(fixed['tied_best_count'], 1)
+        normal, ice, robust = fixed['rows']
+        self.assertEqual([r['id'] for r in fixed['rows']], ['normal_fixed', 'ice_fixed', 'robust'])
+        self.assertEqual(normal['selected_ids'], ['hub_01', 'hub_13', 'hub_28'])
+        self.assertEqual(ice['selected_ids'], ['hub_01', 'hub_16', 'hub_19'])
+        self.assertEqual(robust['selected_ids'], ['hub_01', 'hub_13', 'hub_16'])
+        counts = [[row['scenarios'][s]['covered_sample_points'] for s in ('normal', 'heat', 'ice')]
+                  for row in fixed['rows']]
+        self.assertEqual(counts, [[10, 9, 6], [10, 7, 8], [10, 8, 7]])
+        self.assertEqual([row['worst_conditions'] for row in fixed['rows']], [['ice'], ['heat'], ['ice']])
+        self.assertAlmostEqual(normal['worst_weighted_coverage_pct'], 29.60298496169611)
+        self.assertAlmostEqual(ice['worst_weighted_coverage_pct'], 33.66, places=2)
+        self.assertAlmostEqual(robust['worst_weighted_coverage_pct'], 35.597956, places=6)
+        self.assertAlmostEqual(fixed['gain_vs_normal_pp'], 5.994971, places=6)
+
+    def test_robust_selection_stays_fixed_and_paths_follow_display_condition(self):
+        for condition, count in (('normal', 10), ('heat', 8), ('ice', 7)):
+            with self.subTest(condition=condition):
+                payload = {**self.payload, 'selection_strategy': 'robust', 'travel_mode': 'distance', 'condition': condition}
+                response = self.client.post('/api/optimize', json=payload)
+                self.assertEqual(response.status_code, 200, response.text[:200])
+                result = response.json()
+                self.assertEqual(result['selected_ids'], ['hub_01', 'hub_13', 'hub_16'])
+                self.assertEqual(result['travel_mode'], 'time')
+                self.assertEqual(result['method']['selection_strategy'], 'robust')
+                self.assertEqual(result['method']['condition'], condition)
+                self.assertEqual(result['validation']['combinations_checked'], 3276)
+                self.assertEqual(result['validation']['objective'], 'maximin_weighted_sample_coverage')
+                self.assertEqual(result['robust']['worst_conditions'], ['ice'])
+                self.assertEqual(result['robust']['demand_mode'], 'social_weighted')
+                self.assertAlmostEqual(result['objective_score'], 35.597956, places=6)
+                self.assertEqual(result['coverage_metrics']['covered_sample_points'], count)
+                self.assertEqual(len(result['connections']['features']), count)
+                self.assertTrue(all(f['properties']['condition'] == condition and
+                                    f['properties']['travel_time_min'] <= 10
+                                    for f in result['connections']['features']))
+        response = self.client.post('/api/export/geojson', json=payload)
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        exported = response.json()
+        self.assertEqual(exported['selection_conditions']['travel_mode'], 'time')
+        self.assertEqual([f['properties']['id'] for f in exported['features']], ['hub_01', 'hub_13', 'hub_16'])
+        self.assertEqual(exported['robust']['worst_conditions'], ['ice'])
+
+    def test_four_hubs_still_use_exact_search(self):
+        response = self.client.post('/api/optimize', json={**self.payload, 'hub_count': 4})
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        result = response.json()
+        self.assertEqual(len(result['selected_ids']), 4)
+        self.assertEqual(result['validation']['combinations_checked'], math.comb(28, 4))
+        self.assertTrue(result['validation']['verified'])
+
+    def test_large_sets_have_consistent_bounded_search_in_all_comparisons(self):
+        for hub_count in (5, 10):
+            with self.subTest(hub_count=hub_count):
+                payload = {**self.payload, 'hub_count': hub_count, 'selection_strategy': 'robust'}
+                response = self.client.post('/api/planning/compare', json=payload)
+                self.assertEqual(response.status_code, 200, response.text[:200])
+                comparison = response.json()
+                fixed = comparison['fixed_site_comparison']
+                self.assertFalse(fixed['verified'])
+                self.assertEqual(fixed['algorithm'], 'greedy_swap')
+                self.assertEqual(fixed['combinations_total'], math.comb(28, hub_count))
+                self.assertGreater(fixed['combinations_checked'], 0)
+                self.assertLess(fixed['combinations_checked'], fixed['combinations_total'])
+                self.assertIsNone(fixed['tied_best_count'])
+                for section in ('scenario_comparison', 'sensitivity', 'distance_comparison'):
+                    for row in comparison[section]:
+                        self.assertEqual(len(set(row['selected_ids'])), hub_count)
+                        self.assertFalse(row['verified'])
+                        self.assertEqual(row['algorithm'], 'greedy_swap')
+                        self.assertEqual(row['combinations_total'], math.comb(28, hub_count))
+                opt_response = self.client.post('/api/optimize', json={**payload, 'condition': 'heat'})
+                self.assertEqual(opt_response.status_code, 200, opt_response.text[:200])
+                robust = opt_response.json()
+                self.assertEqual(robust['selected_ids'], fixed['rows'][-1]['selected_ids'])
+                self.assertEqual(robust['validation']['combinations_checked'], fixed['combinations_checked'])
+                self.assertEqual(robust['coverage_metrics']['covered_sample_points'],
+                                 fixed['rows'][-1]['scenarios']['heat']['covered_sample_points'])
+
+    @unittest.skipUnless((ROOT / 'data/national/area_766294b41fbc/bootstrap.json').exists(), 'Chuncheon fixture not present')
+    def test_non_dongjak_uses_its_own_candidate_network_for_five_hubs(self):
+        payload = {**self.payload, 'area_id': 'area_766294b41fbc', 'hub_count': 5, 'selection_strategy': 'robust'}
+        comparison = self.client.post('/api/planning/compare', json=payload)
+        self.assertEqual(comparison.status_code, 200, comparison.text[:200])
+        fixed = comparison.json()['fixed_site_comparison']
+        response = self.client.post('/api/optimize', json=payload)
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        result = response.json()
+        self.assertEqual(len(set(result['selected_ids'])), 5)
+        self.assertEqual(result['selected_ids'], fixed['rows'][-1]['selected_ids'])
+        self.assertTrue(all(37.7 < row['lat'] < 38 and 127.6 < row['lon'] < 127.9 for row in result['selected']))
+        self.assertEqual(fixed['demand_mode'], 'county_weighted')
+        self.assertEqual(fixed['demand_weight_basis']['source_granularity'], 'county')
+        self.assertEqual(fixed['demand_weight_basis']['reference_date'], '2025')
+        self.assertEqual(fixed['demand_weight_basis']['county_region_codes'], ['51110'])
+        self.assertFalse(fixed['demand_weight_basis']['distinguishes_origins'])
+
+    @unittest.skipUnless((ROOT / 'data/national/area_8d1931e7ccf7/bootstrap.json').exists(), 'Gwanak fixture not present')
+    def test_county_prices_are_evaluated_without_inserting_them_in_dong_metrics(self):
+        response = self.client.post('/api/optimize', json={'area_id': 'area_8d1931e7ccf7', 'hub_count': 5})
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        result = response.json()
+        basis = result['price_weight_basis']
+        self.assertEqual(basis['source_granularity'], 'county')
+        self.assertEqual(basis['county_region_codes'], ['11545', '11620'])
+        self.assertTrue(basis['distinguishes_candidates'])
+        self.assertGreater(result['effective_weights']['price'], 0)
+        distinct_prices = {}
+        for row in result['candidates']:
+            self.assertIsNone(row['metrics']['price_per_m2_manwon'])
+            official_price = row['regional_context']['indicators']['price_per_m2_manwon']['value']
+            score = row['normalized_scores']['price']
+            self.assertEqual(distinct_prices.setdefault(official_price, score), score)
+        low, high = sorted(distinct_prices)
+        self.assertGreater(distinct_prices[low], distinct_prices[high])
+
+    @unittest.skipUnless((ROOT / 'data/national/area_766294b41fbc/bootstrap.json').exists(), 'Chuncheon fixture not present')
+    def test_regional_time_gap_does_not_require_legacy_station_buffer_data(self):
+        payload = {**self.payload, 'area_id': 'area_766294b41fbc', 'hub_count': 5,
+                   'weights': dict(demand=0, access_gap=1, slope=0, price=0, vehicle=0), 'transit_walk_min': 1}
+        response = self.client.post('/api/planning/compare', json=payload)
+        self.assertEqual(response.status_code, 200, response.text[:200])
+        result = response.json()
+        self.assertEqual(result['sensitivity'][0]['weights']['access_gap'], 1)
+        self.assertFalse(result['distance_comparison'][0]['available'])
+        self.assertEqual(result['distance_comparison'][0]['combinations_checked'], 0)
+        self.assertEqual(len(result['distance_comparison'][1]['selected_ids']), 5)
 
     def test_invalid_scenario_values_are_visible(self):
         for values in ({'heat_speed_factor': 0}, {'threshold_min': 0}, {'ice_restriction': 'invented'},
-                       {'wheelchair_max_slope_deg': 90}, {'transit_mode': 'fake'}):
+                       {'wheelchair_max_slope_deg': 90}, {'transit_mode': 'fake'}, {'selection_strategy': 'fake'}):
             self.assertEqual(self.client.post('/api/optimize', json={**self.payload, **values}).status_code, 422)
 
     def test_distance_candidate_and_assignment_use_the_same_path_time(self):
@@ -78,6 +230,32 @@ class PlanningAPIContractTests(unittest.TestCase):
         self.assertTrue(result['data_quality'])
         self.assertGreater(len(result['sources']), 0)
         self.assertEqual(len(result['features']), 3)
+
+
+class RobustSearchTests(unittest.TestCase):
+    @staticmethod
+    def context(candidate_ids, weights, mode='social_weighted'):
+        return {'candidates': [{'id': candidate_id} for candidate_id in candidate_ids],
+                'demand_weights': np.asarray(weights), 'demand_mode': mode,
+                'available_social_metrics': [], 'missing_social_metrics': {}}
+
+    def test_equal_objectives_use_id_order_and_count_all_chunks(self):
+        ids = [f'hub_{i:02d}' for i in reversed(range(75))]
+        context = self.context(ids, [1., 1.], 'unweighted_fallback')
+        times = {s: np.full((2, 75), 8.) for s in ('normal', 'heat', 'ice')}
+        fixed, _, _ = PlanningService()._fixed_site_comparison(context, times, 10, 2)
+        self.assertEqual(fixed['rows'][0]['selected_ids'], ['hub_00', 'hub_01'])
+        self.assertEqual(fixed['tied_best_count'], 2775)
+        self.assertEqual(fixed['demand_mode'], 'unweighted_fallback')
+        self.assertEqual(fixed['rows'][0]['worst_conditions'], ['normal', 'heat', 'ice'])
+        self.assertEqual(fixed['rows'][0]['worst_weighted_coverage_pct'], 100)
+
+    def test_tiny_objective_difference_is_not_rounded_into_tie(self):
+        context = self.context(['a', 'b'], [1., 1.000000001])
+        times = {s: np.array([[5., 15.], [15., 5.]]) for s in ('normal', 'heat', 'ice')}
+        fixed, _, _ = PlanningService()._fixed_site_comparison(context, times, 10, 1)
+        self.assertEqual(fixed['rows'][0]['selected_ids'], ['b'])
+        self.assertEqual(fixed['tied_best_count'], 1)
 
 
 if __name__ == '__main__':

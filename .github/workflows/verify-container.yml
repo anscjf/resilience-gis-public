@@ -48,6 +48,8 @@ jobs:
                       body = json.load(response)
                   if (body.get('status') == 'ok'
                           and body.get('app_id') == 'climategis-studio'
+                          and body.get('ui_profile') == 'public'
+                          and 'multi_hub_selection' in body.get('features', [])
                           and body.get('engine_error') is None):
                       print('GIS engines ready')
                       break
@@ -105,6 +107,13 @@ jobs:
               result = json.load(response)
           assert [r['covered_sample_points'] for r in result['scenario_comparison']] == [10, 9, 8]
           assert [r['changed_hubs'] for r in result['sensitivity']] == [0, 0, 1, 1, 0]
+          fixed = result['fixed_site_comparison']
+          assert fixed['verified'] and fixed['algorithm'] == 'exact'
+          assert fixed['combinations_checked'] == fixed['combinations_total'] == 3276
+          robust = next(row for row in fixed['rows'] if row['id'] == 'robust')
+          assert robust['selected_ids'] == ['hub_01', 'hub_13', 'hub_16']
+          assert [robust['scenarios'][s]['covered_sample_points'] for s in ('normal', 'heat', 'ice')] == [10, 8, 7]
+          assert abs(robust['worst_weighted_coverage_pct'] - 35.597956) < 0.000001
           print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
           PY
 
@@ -115,7 +124,7 @@ jobs:
           import urllib.request
 
           base = 'http://127.0.0.1:17860'
-          for area_id in ['area_766294b41fbc', 'area_4c43b50925db', 'dongjak']:
+          for area_id in ['area_766294b41fbc', 'area_4c43b50925db', 'area_9c21b603a533', 'dongjak']:
               with urllib.request.urlopen(base + '/api/areas/' + area_id, timeout=180) as response:
                   bundle = json.load(response)
               assert isinstance(bundle, dict) and bundle, area_id
@@ -128,8 +137,48 @@ jobs:
                   result = json.load(response)
               assert len(result['selected_ids']) == 2, area_id
               assert result['validation']['verified'], area_id
+              if area_id != 'dongjak':
+                  with urllib.request.urlopen(base + '/api/support/' + area_id, timeout=180) as response:
+                      support = json.load(response)
+                  assert support['metadata']['requested_area_id'] == area_id
+                  assert support['metadata']['bus_stops']['source_cache'] == 'regional_bus_stops.geojson'
+                  assert support['availability']['bus_stops']['count'] > 0
+                  assert support['availability']['terrain_aspect']['count'] > 0
+                  assert not support['availability']['heat_shelters']['available']
               print(json.dumps({'area_id': area_id, 'selected_ids': result['selected_ids'],
                                 'score': result['objective_score']}))
+          PY
+          docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
+          test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false
+
+      - name: Verify expanded search and the observed county-price basis
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          def optimize(**payload):
+              request = urllib.request.Request('http://127.0.0.1:17860/api/optimize',
+                  data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'})
+              with urllib.request.urlopen(request, timeout=300) as response:
+                  return json.load(response)
+
+          for area_id, count in [('area_9c21b603a533', 5), ('dongjak', 10)]:
+              result = optimize(area_id=area_id, hub_count=count, selection_strategy='robust', transit_mode='combined')
+              evidence = result['validation']
+              assert len(set(result['selected_ids'])) == count
+              assert result['method']['unit'] == 'min'
+              assert evidence['algorithm'] == 'greedy_swap' and not evidence['verified']
+              assert 0 < evidence['combinations_checked'] < evidence['combinations_total']
+              assert result['robust']['conditions'] == ['normal', 'heat', 'ice']
+              if area_id == 'area_9c21b603a533':
+                  assert result['price_weight_basis']['source_granularity'] == 'county'
+              print(json.dumps({'area_id': area_id, 'hubs': count, 'search': evidence}))
+
+          price = optimize(area_id='area_8d1931e7ccf7', hub_count=5)
+          assert price['price_weight_basis']['source_granularity'] == 'county'
+          assert price['price_weight_basis']['distinguishes_candidates']
+          assert price['effective_weights']['price'] > 0
           PY
           docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
           test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false

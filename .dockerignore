@@ -9,6 +9,7 @@
 !gis_engine.py
 !national_gis.py
 !national_stats.py
+!housing_prices.py
 !area_service.py
 !region_search.py
 !gis_layers.py
@@ -50,3 +51,7 @@
 **/*.zip
 **/*.7z
 **/*.log
+data/geocoding
+data/geocoding/**
+data/national/*/raw
+data/national/*/raw/**

@@ -15,3 +15,58 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
 @media(max-width:1160px){.climate-settings .field-row>input{width:131px}.map-workspace .result-tools{gap:7px}}
 @media(max-width:560px){.map-workspace .result-tabs{gap:13px}.map-workspace .result-tools #compare-button{padding:0 5px;font-size:9px}.map-workspace .result-tools input{width:76px}.analysis-notes{font-size:9px}.comparison-wrap{padding:0 9px 8px}.legend-support{font-size:8px;gap:6px;margin-top:8px}}
 .map-workspace .comparison-block table{table-layout:auto}.map-workspace .comparison-block th:first-child{width:130px}.map-workspace .comparison-block th:nth-child(2){width:135px;text-align:left}.map-workspace .comparison-block td:nth-child(2){text-align:left}.map-workspace .comparison-block td{overflow:visible;text-overflow:clip}.map-workspace .comparison-block th{cursor:default}.legend-support.origin-key{flex-wrap:wrap;column-gap:5px;row-gap:4px}.legend-support.origin-key>span{white-space:nowrap}
+
+.report-case{margin-top:6px;padding:5px 9px;border:1px solid #cbd8e1;background:#f6f9fb;color:#365d7a;font-size:11px}
+.report-case:disabled{opacity:.55}
+.fixed-comparison{max-width:1050px;margin-bottom:14px}
+.fixed-comparison .comparison-block{margin-bottom:0}
+.map-workspace .table-wrap .fixed-comparison table{min-width:625px}
+.map-workspace .fixed-comparison th:last-child,.map-workspace .fixed-comparison td:last-child{text-align:right}
+.map-workspace .fixed-comparison .robust-row td{background:#eaf2f8;color:#244c68;font-weight:600}
+.fixed-comparison .worst-condition{margin-left:4px;color:#657e91;font-size:9px}
+.fixed-comparison-footer{display:flex;justify-content:space-between;align-items:center;gap:8px;padding-top:5px;color:#537187;font-size:10px;line-height:1.5}
+.fixed-comparison-footer button{flex:none;padding:3px 7px;border:1px solid #cbd8e1;color:#365d7a;background:#f6f9fb;font-size:10px}
+@media(min-width:851px){
+.table-open .map-workspace:has(#fixed-comparison-wrap:not([hidden]) .fixed-comparison){grid-template-rows:44px minmax(0,1fr) min(258px,35vh) 29px}
+ .map-workspace .fixed-comparison th{height:28px;font-size:11px}
+ .map-workspace .fixed-comparison td{height:30px;font-size:12px}
+}
+
+.map-scenarios{position:absolute;top:14px;left:17px;z-index:650;display:flex;gap:1px;padding:2px;border:1px solid #cad4dc;background:#fff}
+.map-scenarios button{height:26px;border:0;padding:0 10px;color:#496379;font-size:11px}
+.map-scenarios button[aria-pressed="true"]{color:#fff;background:#244b68}
+.map-scenarios button[data-map-condition="heat"][aria-pressed="true"]{background:#9f5429}
+.map-scenarios button[data-map-condition="ice"][aria-pressed="true"]{background:#635287}
+.candidate-popup .leaflet-popup-content-wrapper{border:1px solid #c7d4de;border-radius:3px;box-shadow:0 4px 16px #1e344425}
+.candidate-popup .leaflet-popup-content{margin:13px 17px;line-height:1.55;color:#263b4d;font:12px/1.55 "Malgun Gothic",sans-serif}
+.candidate-detail-label{color:#76562e;font-size:10px;margin-bottom:3px}
+.candidate-popup strong{display:block;padding-right:8px;font-size:14px}
+.candidate-popup dl{display:grid;grid-template-columns:minmax(100px,1fr) auto;gap:4px 14px;margin:8px 0 0;padding-top:7px;border-top:1px solid #dde5eb}
+.candidate-popup dd{margin:0;text-align:right;font-variant-numeric:tabular-nums}
+.candidate-popup dt{color:#576c7c}
+.regional-legend{display:grid;gap:5px;margin-top:12px;font-size:11px;color:#536777}
+.regional-legend strong{margin-bottom:1px!important}
+.legend-coverage-note{margin-top:8px;color:#596d7b;font-size:10px}
+.legend-support>i.collection-line{width:15px;height:0;border-top:2px dashed #55768d;border-radius:0}
+.legend-support>i.missing-grid{width:10px;height:10px;border:1px dashed #a27653;border-radius:0}
+.metric-scope{margin-left:3px;color:#637d91;font-size:9px}
+#map .candidate-marker{box-sizing:border-box}
+#map .candidate-marker.selected{border-width:2px!important;box-shadow:0 0 0 1.7px white}
+.site-address-legend{margin:0 0 13px;padding-bottom:10px;border-bottom:1px solid #dbe4ea}
+.site-address-list{max-height:166px;overflow:auto;scrollbar-width:thin}
+.site-address{display:grid;grid-template-columns:22px minmax(0,1fr);align-items:start;gap:6px;width:100%;height:auto;border:0;padding:5px 2px;background:transparent;text-align:left;font-size:10px;line-height:1.4}
+.site-address>b{display:grid;place-items:center;width:19px;height:19px;border:1.5px solid #29252d;border-radius:50%;background:#ffbc30;color:#25232d}
+.map-legend .site-address strong{margin:0!important;color:#304454;font-size:10px}
+.site-address>span>span,.site-address small{display:block;color:#607a8c;overflow-wrap:anywhere}
+.site-address small{font-variant-numeric:tabular-nums;font-size:9px}
+@media(max-width:560px){
+ .map-scenarios{top:8px;left:8px}
+ .map-scenarios button{height:23px;padding:0 7px;font-size:10px}
+ .regional-legend,.legend-coverage-note{font-size:8px}
+ .map-workspace .result-tabs{gap:10px}
+ .workspace-footer{gap:10px}
+ .site-address-list{max-height:96px}
+ .site-address{grid-template-columns:17px minmax(0,1fr);gap:4px;font-size:8px}
+ .site-address>b{width:15px;height:15px}
+ .map-legend .site-address strong,.site-address small{font-size:8px}
+}

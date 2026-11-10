@@ -12,11 +12,13 @@ from pathlib import Path
 import re
 from typing import Any
 
+from housing_prices import COUNT_KEY, PRICE_KEY, load_county_prices
+
 
 DATA_DIR = Path(__file__).resolve().parent / "data" / "national_stats"
 REQUIRED_METRICS = ("registered_population", "older_population", "older_rate_pct",
                     "registered_disability_count", "registered_disability_rate_pct",
-                    "recipient_rate_pct", "price_per_m2_manwon")
+                    "recipient_rate_pct", PRICE_KEY, COUNT_KEY)
 ALIASES = {"강원도": "강원특별자치도", "전라북도": "전북특별자치도",
            "제주도": "제주특별자치도", "서울시": "서울특별시",
            "부산시": "부산광역시", "대구시": "대구광역시",
@@ -42,6 +44,7 @@ class NationalStatsStore:
             "records": [], "sources": [], "limitations": ["공식 통계 캐시 파일이 없습니다."]}
         self.records = self.snapshot.get("records", [])
         self.by_code = {str(row["region_code"]): row for row in self.records}
+        self.county_prices = load_county_prices(path.parent, str(self.snapshot.get("reference_year", "2025")))
 
     def _resolve(self, region_name: str | None, region_code: str | None) -> tuple[dict | None, list[dict], str]:
         name = _normalized(region_name)
@@ -77,21 +80,36 @@ class NationalStatsStore:
         row, alternatives, resolution = self._resolve(region_name, region_code)
         sources = copy.deepcopy(self.snapshot.get("sources", []))
         metrics = {key: row.get(key) if row else None for key in REQUIRED_METRICS}
+        price = self.county_prices.get(str(row["region_code"])) if row else None
+        if price is not None:
+            metrics.update({key: price[key] for key in (PRICE_KEY, COUNT_KEY)})
+            sources.append(copy.deepcopy(price["source"]))
         indicators = {}
         for key, value in metrics.items():
             source_id = "disability2025" if "disability" in key else "population2025"
             source = next((item for item in sources if item["id"] == source_id), None)
-            if key in ("recipient_rate_pct", "price_per_m2_manwon"):
+            if key == "recipient_rate_pct":
                 source = None
+            price_field = key in (PRICE_KEY, COUNT_KEY)
+            if price_field:
+                source = copy.deepcopy(price["source"]) if price else None
             indicators[key] = {
                 "value": value, "status": "observed" if value is not None else "not_collected",
-                "unit": "%" if key.endswith("pct") else "만원/㎡" if "price" in key else "명",
+                "unit": "%" if key.endswith("pct") else "만원/㎡" if key == PRICE_KEY else "건" if key == COUNT_KEY else "명",
                 "reference_date": row["year"] if row and value is not None else None,
                 "granularity": row["granularity"] if row and value is not None else None,
                 "region_code": row["region_code"] if row else None,
                 "source": source if value is not None else None,
                 "context_only": True,
             }
+            if price_field and price is not None:
+                indicators[key].update(
+                    reference_date=price["reference_year"],
+                    reference_period=copy.deepcopy(price["reference_period"]),
+                    granularity=price["granularity"],
+                    n_transactions=price[COUNT_KEY],
+                    snapshot=copy.deepcopy(price["snapshot"]),
+                )
         if row and metrics["registered_disability_rate_pct"] is not None:
             indicators["registered_disability_rate_pct"]["calculation"] = (
                 "같은 2025년·동일한 광역명과 시군구명의 등록장애인수 / 주민등록 총인구 × 100")
@@ -99,8 +117,9 @@ class NationalStatsStore:
                 item for item in sources if item["id"] == "population2025")
         missing = [key for key, value in metrics.items() if value is None]
         reasons = {key: "해당 지역·공간단위의 공식 관측값이 캐시에 없습니다." for key in missing}
-        if "price_per_m2_manwon" in missing:
-            reasons["price_per_m2_manwon"] = "전국 실거래 가격 캐시 미확보. 국토교통부 실거래 API는 별도 인증이 필요하며 타지역 가격을 대입하지 않습니다."
+        for key in (PRICE_KEY, COUNT_KEY):
+            if key in missing:
+                reasons[key] = "해당 시군구의 아파트 매매 실거래 집계 미확보. 국토교통부 공개 CSV를 가져올 수 있습니다."
         if "recipient_rate_pct" in missing:
             reasons["recipient_rate_pct"] = "전국 동일 기준의 수급률 캐시 미확보. 동작구 통계를 다른 지역에 대입하지 않습니다."
         return {

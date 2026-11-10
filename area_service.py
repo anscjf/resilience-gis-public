@@ -1,7 +1,6 @@
 """Isolated GIS areas and background loading for the nationwide map."""
 from __future__ import annotations
 
-import copy
 import logging
 import threading
 import time
@@ -37,17 +36,21 @@ class AreaService:
         if not area_id or area_id == 'dongjak':
             return self.default_factory()
         with self._lock:
-            gis = self.manager().get_engine(area_id)
             if area_id not in self._models:
+                self._models.clear()
+            gis = self.manager().get_engine(area_id)
+            if area_id not in self._models or self._models[area_id].gis is not gis:
                 from ai_engine import AIEngine
                 self._models[area_id] = AIEngine(gis)
             return gis, self._models[area_id]
 
     def bundle(self, area_id: str = 'dongjak') -> dict:
         gis, _ = self.engines(area_id)
-        bootstrap = copy.deepcopy(gis.bootstrap())
+        # The HTTP boundary normalizes and copies this payload for each response.
+        bootstrap = gis.bootstrap()
         return {'area_id': area_id, 'bootstrap': bootstrap,
-                'availability': bootstrap.get('availability', self._default_availability(bootstrap))}
+                'availability': bootstrap.get('availability', self._default_availability(bootstrap)),
+                'data_status': bootstrap.get('data_status', {})}
 
     @staticmethod
     def _default_availability(bootstrap: dict) -> dict:
@@ -77,22 +80,28 @@ class AreaService:
         try:
             self._update(job_id, stage='region')
             geocoded = None
-            try:
-                geocoded = self.searcher.reverse(payload['lat'], payload['lon'])
-            except Exception:
-                LOG.info('Reverse geocoding unavailable; retaining coordinates', exc_info=True)
+            manager = self.manager()
+            cached_id = manager.cached_region_id(
+                payload['lat'], payload['lon'], payload.get('radius_m', 1200), payload.get('region_code'))
+            if not cached_id and not payload.get('region_name'):
+                try:
+                    geocoded = self.searcher.reverse(payload['lat'], payload['lon'])
+                except Exception:
+                    LOG.info('Reverse geocoding unavailable; retaining coordinates', exc_info=True)
             name = (geocoded or {}).get('region_name') or payload.get('region_name') or f"{payload['lat']:.4f}, {payload['lon']:.4f}"
             self._update(job_id, stage='gis')
-            prepared = self.manager().prepare_region(
+            with self._lock:
+                self._models.clear()
+            prepared = manager.prepare_region(
                 lat=payload['lat'], lon=payload['lon'], radius_m=payload.get('radius_m', 1200),
                 region_name=name, region_code=payload.get('region_code'))
             area_id = prepared['area_id']
-            self._update(job_id, stage='ready')
-            result = self.bundle(area_id)
-            result['cache_hit'] = bool(prepared.get('cache_hit'))
+            # Keep completion metadata rather than retaining a copy of the
+            # full bootstrap map for every finished job.
+            completed = {'area_id': area_id, 'cache_hit': bool(prepared.get('cache_hit'))}
             if geocoded:
-                result['region'] = geocoded
-            self._update(job_id, status='complete', result=result)
+                completed['region'] = geocoded
+            self._update(job_id, status='complete', stage='ready', completed=completed)
         except Exception as exc:
             LOG.exception('GIS area preparation failed')
             self._update(job_id, status='error', error=str(exc), error_code=type(exc).__name__)
@@ -110,4 +119,7 @@ class AreaService:
             result = dict(self._jobs[job_id])
             finished = result.pop('finished_at', None) or time.time()
             result['elapsed_seconds'] = round(finished - result.pop('started_at'), 1)
-            return result
+        completed = result.pop('completed', None)
+        if completed is not None:
+            result['result'] = {**self.bundle(completed['area_id']), **completed}
+        return result
