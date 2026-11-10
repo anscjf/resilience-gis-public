@@ -11,9 +11,9 @@ import time
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Path as ApiPath
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -28,6 +28,7 @@ _startup_error: str | None = None
 _started_at = time.time()
 _area_service: Any = None
 _planning_service: Any = None
+_journey_service: Any = None
 
 
 def planning():
@@ -37,6 +38,15 @@ def planning():
             from planning_service import PlanningService
             _planning_service = PlanningService()
         return _planning_service
+
+
+def journeys():
+    global _journey_service
+    with _engine_lock:
+        if _journey_service is None:
+            from journey_service import JourneyService
+            _journey_service = JourneyService()
+        return _journey_service
 
 
 def areas():
@@ -93,7 +103,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="4.1.0",
+    version="4.2.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -118,19 +128,7 @@ class Weights(BaseModel):
         return self
 
 
-class OptimizeRequest(BaseModel):
-    model_config = ConfigDict(extra="ignore")
-    hub_count: int = Field(1, ge=1, le=10)
-    radius_m: float = Field(500, ge=100, le=1500)
-    weights: Weights = Field(default_factory=Weights)
-    algorithm: Literal["genetic", "exact"] = "genetic"
-    seed: int = Field(42, ge=0, le=2_147_483_647)
-    population: int = Field(60, ge=12, le=160)
-    generations: int = Field(60, ge=1, le=150)
-    area_id: str = Field('dongjak', min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')
-    selection_strategy: Literal['scenario', 'robust'] = 'scenario'
-    travel_mode: Literal['distance', 'time'] = 'distance'
-    threshold_min: float = Field(10, ge=1, le=60)
+class ClimateConditions(BaseModel):
     condition: Literal['normal', 'heat', 'ice'] = 'normal'
     mobility: Literal['standard', 'slow', 'wheelchair'] = 'standard'
     heat_speed_factor: float = Field(.8, gt=0, le=1)
@@ -143,6 +141,21 @@ class OptimizeRequest(BaseModel):
     ice_north_halfwidth_deg: float = Field(45, ge=0, le=180)
     ice_missing_aspect_policy: Literal['retain', 'exclude'] = 'retain'
     max_abs_grade: float | None = Field(None, gt=0)
+
+
+class OptimizeRequest(ClimateConditions):
+    model_config = ConfigDict(extra="ignore")
+    hub_count: int = Field(1, ge=1, le=10)
+    radius_m: float = Field(500, ge=100, le=1500)
+    weights: Weights = Field(default_factory=Weights)
+    algorithm: Literal["genetic", "exact"] = "genetic"
+    seed: int = Field(42, ge=0, le=2_147_483_647)
+    population: int = Field(60, ge=12, le=160)
+    generations: int = Field(60, ge=1, le=150)
+    area_id: str = Field('dongjak', min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')
+    selection_strategy: Literal['scenario', 'robust'] = 'scenario'
+    travel_mode: Literal['distance', 'time'] = 'distance'
+    threshold_min: float = Field(10, ge=1, le=60)
     transit_mode: Literal['rail', 'combined'] = 'rail'
     transit_walk_min: float = Field(5, ge=1, le=30)
     prefer_outside_station_500m: bool = False
@@ -160,6 +173,23 @@ class OptimizeRequest(BaseModel):
 
 class VerificationRequest(OptimizeRequest):
     reference_candidate_ids: list[str] | None = Field(None, max_length=10)
+
+
+AreaID = Annotated[str, Field(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')]
+JourneyPointID = Annotated[str, Field(min_length=1, max_length=160)]
+
+
+class JourneyRequest(ClimateConditions):
+    model_config = ConfigDict(extra="forbid")
+    area_id: AreaID = 'dongjak'
+    origin_id: JourneyPointID
+    destination_id: JourneyPointID
+    hub_ids: list[JourneyPointID] = Field(default_factory=list, max_length=10)
+    drt_wait_min: float = Field(8, ge=0, le=90)
+    hub_drt_wait_min: float = Field(8, ge=0, le=90)
+    hub_open: bool = True
+    drt_speed_kmh: float = Field(18, ge=5, le=60)
+    transit_wait_min: float = Field(7, ge=0, le=90)
 
 
 class AreaLoadRequest(BaseModel):
@@ -228,7 +258,7 @@ def health():
         "photo_feature": False,
         "external_ai_key_required": False,
         "features": ['directed_slope_time', 'climate_scenarios', 'bus_shelter_layers', 'weight_sensitivity',
-                     'robust_fixed_sites', 'multi_hub_selection', 'regional_observed_layers'],
+                     'robust_fixed_sites', 'end_to_end_journeys', 'multi_hub_selection', 'regional_observed_layers'],
         "engine_error": _startup_error,
     }
 
@@ -310,6 +340,31 @@ def _planning_comparison(request: OptimizeRequest, *, verification_only=False):
     except Exception as exc:
         LOGGER.exception('Planning comparison failed')
         raise HTTPException(500, '조건 비교 중 오류가 발생했습니다.') from exc
+
+
+@app.get('/api/journeys/{area_id}/options')
+def journey_options(area_id: Annotated[str, ApiPath(min_length=1, max_length=100, pattern=r'^[A-Za-z0-9_.-]+$')]):
+    try:
+        gis, _ = areas().engines(area_id)
+        return clean_json(journeys().options(gis, area_id))
+    except (KeyError, FileNotFoundError, ValueError) as exc:
+        raise HTTPException(404, '지역 없음') from exc
+
+
+@app.post('/api/journeys/compare')
+def compare_journeys(request: JourneyRequest):
+    try:
+        gis, _ = areas().engines(request.area_id)
+        return clean_json(journeys().compare(gis, request.model_dump()))
+    except FileNotFoundError as exc:
+        raise HTTPException(404, '지역 없음') from exc
+    except (KeyError, ValueError) as exc:
+        raise HTTPException(422, str(exc)) from exc
+    except HTTPException:
+        raise
+    except Exception as exc:
+        LOGGER.exception('Journey comparison failed')
+        raise HTTPException(500, '선택한 여정을 계산하지 못했습니다.') from exc
 
 
 @app.get('/api/regions/search')

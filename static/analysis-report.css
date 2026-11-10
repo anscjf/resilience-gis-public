@@ -138,3 +138,28 @@ h3 { margin-bottom: 6px; font-size: 11pt; line-height: 1.35; }
   .report-table tr, .metrics, .map-figure, .source-list li { break-inside: avoid; }
   h2, h3 { break-after: avoid; }
 }
+
+.journey-report-od { padding: 7px 10px; background: #eef4f5; color: #294552; font-weight: 700; }
+.journey-report-od span { padding: 0 4px; color: #3c6f7a; }
+.journey-report-maps { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
+.journey-report-maps figure { border: 1px solid #d6e0e3; min-width: 0; }
+.journey-report-maps figcaption { padding: 4px 7px; color: #345667; font-weight: 700; background: #fafcfc; }
+.journey-report-map { display: block; width: 100%; overflow: hidden; }
+.journey-report-key { display: flex; flex-wrap: wrap; gap: 4px 12px; margin-top: 5px; font-size: 8pt; color: #455d6a; }
+.journey-report-key i { display: inline-block; width: 12px; margin-right: 4px; border-top: 2px solid; vertical-align: 2px; }
+.journey-report-key .journey-walk { border-top-style: dashed; color: #526775; }
+.journey-report-key .journey-transit { color: #3b6589; }
+.journey-report-key .journey-drt { color: #96533a; }
+.journey-report-key .journey-hub { color: #176d65; }
+.journey-report-times th:first-child { width: 18%; }
+.journey-report-times th:last-child { width: 15%; }
+.journey-report-times th:not(:first-child),
+.journey-report-times td:not(:first-child) { text-align: right; font-variant-numeric: tabular-nums; }
+.block:has(.journey-report-times) h3 small { margin-left: 4px; font-size: 8.2pt; color: #536976; font-weight: 400; }
+@media screen and (max-width: 480px) {
+  .journey-report-maps { grid-template-columns: 1fr; }
+  .journey-report-times { font-size: 7.2pt; }
+}
+
+.journey-report-settings .specs > div { grid-template-columns: 8.8em 1fr; }
+.journey-report-maps figcaption small { display: block; font-weight: 400; color: #526775; }

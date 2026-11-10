@@ -699,6 +699,27 @@ async function verifyConditions({showPanel=true}={}){
  return null;
 }
 
+function renderJourney(){
+ const panel=$('journey-wrap');
+ window.JourneyCompare?.render(panel,{
+  map:S.map,areaId:S.areaId,areaName:S.dataName,
+  active:!panel.hidden&&!$('result-panel').hidden,
+  conditions:captureConditions(),selectedIds:S.selected,request,post,openReport:openJourneyReport,
+ });
+}
+
+function openJourneyReport(result){
+ if(!result||result.area_id!==S.areaId||!window.AnalysisReport)return;
+ const preview=window.open('','_blank');
+ if(!preview){message('PDF 미리보기 창을 열 수 없습니다.');return;}
+ preview.opener=null;
+ preview.document.title='여정 비교 보고서';
+ preview.document.body.textContent='여정 비교 보고서를 준비하고 있습니다.';
+ void window.AnalysisReport.openJourney({
+  result,areaName:S.dataName,roads:S.data?.layers?.roads,
+ },preview).catch(error=>{if(!preview.closed)preview.document.body.textContent='보고서를 준비할 수 없습니다. '+error.message;});
+}
+
 function openAnalysisReport(){
  if(!S.result||S.pendingDirty||S.busy){message('현재 조건으로 분석을 실행하세요.');return;}
  if(!window.AnalysisReport){message('PDF 미리보기를 준비 중입니다.');return;}
@@ -1142,9 +1163,11 @@ function refreshState(){
  updateSearchLabel();
  ['open-comparison','open-fixed'].forEach(id=>{$(id).disabled=S.busy||!S.data||S.collectionDirty;});
  $('open-evidence').disabled=!S.result;
+ $('open-journey').disabled=!S.data||S.busy||S.collectionDirty;
  renderMapScenarios();
  $('analyze-button').disabled=S.busy||!S.center;$('analyze-button').textContent='분석 실행';$('export-save').disabled=!S.result;$('focus-selection').disabled=!S.selected.length;$('fit-analysis').disabled=!S.data;$('compare-button').disabled=S.busy||!S.data||S.collectionDirty;$('compare-button').textContent=S.busy&&S.busyKind==='compare'?'비교 중':'조건 비교';renderComparison();
  renderEvidence();
+ renderJourney();
 }
 function setPickMode(on){S.pickMode=!!on;$('pick-center').setAttribute('aria-pressed',String(S.pickMode));document.body.classList.toggle('pick-mode',S.pickMode);S.map.getContainer().style.cursor=S.pickMode?'crosshair':'';}
 function setPanel(panel){document.querySelectorAll('[data-panel]').forEach(b=>{const active=b.dataset.panel===panel;b.classList.toggle('active',active);b.setAttribute('aria-selected',String(active));});$('analysis-controls').hidden=panel!=='analysis';$('layer-controls').hidden=panel!=='layers';}
@@ -1153,17 +1176,20 @@ function setResultTab(tab){
   const active=button.dataset.resultTab===tab;
   button.classList.toggle('active',active);button.setAttribute('aria-selected',String(active));
  });
- const panels={candidates:'candidate-table-wrap',data:'availability-table-wrap',evidence:'evidence-wrap',comparison:'comparison-wrap',fixed:'fixed-comparison-wrap'};
+ const panels={candidates:'candidate-table-wrap',data:'availability-table-wrap',evidence:'evidence-wrap',comparison:'comparison-wrap',fixed:'fixed-comparison-wrap',journey:'journey-wrap'};
  for(const [name,id] of Object.entries(panels))$(id).hidden=tab!==name;
  $('candidate-search').hidden=tab!=='candidates';
  $('fit-results').hidden=tab!=='candidates';
- $('compare-button').hidden=tab==='evidence';
+ $('compare-button').hidden=tab==='evidence'||tab==='journey';
+ $('selection-totals').hidden=tab==='journey';
+ $('open-journey').classList.toggle('active',tab==='journey'&&!$('result-panel').hidden);
  $('open-evidence').classList.toggle('active',tab==='evidence'&&!$('result-panel').hidden);
  $('data-button').classList.toggle('active',tab==='data'&&!$('result-panel').hidden);
  $('open-comparison').classList.toggle('active',tab==='comparison'&&!$('result-panel').hidden);
  $('open-fixed').classList.toggle('active',tab==='fixed'&&!$('result-panel').hidden);
  if(tab==='evidence')renderEvidence();
  else window.SiteEvidence?.clearPreview();
+ renderJourney();
 }
 function fitAnalysis(bounds=analysisBounds()){
  if(!bounds?.isValid())return;
@@ -1220,7 +1246,7 @@ function loadOverview(){
  })();
 }
 function resizeMap(fit=false){requestAnimationFrame(()=>{S.map.invalidateSize({animate:false,pan:false});if(fit&&S.data)fitAnalysis();});}
-function showResults(on,tab=null){$('result-panel').hidden=!on;document.body.classList.toggle('table-open',on);$('results-button').classList.toggle('active',on);$('results-button').setAttribute('aria-expanded',String(on));if(tab)setResultTab(tab);else $('data-button').classList.toggle('active',on&&!$('availability-table-wrap').hidden);if(!on){$('open-evidence').classList.remove('active');window.SiteEvidence?.clearPreview();}resizeMap(true);}
+function showResults(on,tab=null){$('result-panel').hidden=!on;document.body.classList.toggle('table-open',on);$('results-button').classList.toggle('active',on);$('results-button').setAttribute('aria-expanded',String(on));if(tab)setResultTab(tab);else $('data-button').classList.toggle('active',on&&!$('availability-table-wrap').hidden);if(!on){$('open-evidence').classList.remove('active');$('open-journey').classList.remove('active');window.SiteEvidence?.clearPreview();renderJourney();}resizeMap(true);}
 function updateViewButtons(){document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active',b.dataset.view===(S.analysisMode?'analysis':'basemap')));}
 function setViewMode(mode,fit=false){
  const previous=S.analysisMode?'analysis':'basemap';
@@ -1278,7 +1304,7 @@ function init(){
  document.querySelectorAll('[data-map-condition]').forEach(button=>button.addEventListener('click',()=>changeMapCondition(button.dataset.mapCondition)));
  document.querySelectorAll('[data-panel]').forEach(b=>b.addEventListener('click',()=>setPanel(b.dataset.panel)));document.querySelectorAll('[data-view]').forEach(b=>b.addEventListener('click',()=>setViewMode(b.dataset.view)));
  on('panel-toggle','click',()=>{const closed=document.body.classList.toggle('panel-collapsed');$('panel-toggle').setAttribute('aria-expanded',String(!closed));$('panel-toggle').setAttribute('aria-label',closed?'조작 패널 열기':'조작 패널 접기');resizeMap(true);});on('panel-close','click',()=>{document.body.classList.add('panel-collapsed');$('panel-toggle').setAttribute('aria-expanded','false');resizeMap(true);});
- on('results-button','click',()=>showResults($('result-panel').hidden,'candidates'));on('data-button','click',()=>showResults(true,'data'));on('close-results','click',()=>showResults(false));document.querySelectorAll('[data-result-tab]').forEach(b=>b.addEventListener('click',()=>setResultTab(b.dataset.resultTab)));
+ on('results-button','click',()=>showResults($('result-panel').hidden,'candidates'));on('data-button','click',()=>showResults(true,'data'));on('close-results','click',()=>showResults(false));on('open-journey','click',()=>showResults(true,'journey'));document.querySelectorAll('[data-result-tab]').forEach(b=>b.addEventListener('click',()=>setResultTab(b.dataset.resultTab)));
  document.querySelectorAll('[id^="layer-"]').forEach(input=>input.addEventListener('change',()=>{applyLayers();drawLabels();renderLegend();}));on('buffer-radius','change',()=>{drawBuffers();applyLayers();renderLegend();});on('candidate-search','input',()=>{S.query=$('candidate-search').value.trim().toLocaleLowerCase();renderCandidates();});
  document.querySelectorAll('th[data-sort]').forEach(th=>{th.tabIndex=0;const sort=()=>{const key=th.dataset.sort;if(key===S.sort.key)S.sort.direction*=-1;else S.sort={key,direction:['selected','score','older','disabled'].includes(key)?-1:1};renderCandidates();};th.addEventListener('click',sort);th.addEventListener('keydown',e=>{if(e.key==='Enter')sort();});});
  on('fit-results','click',fitCandidates);on('fit-analysis','click',()=>setMapScope('district'));on('fit-collection','click',()=>setMapScope('collection'));on('focus-selection','click',()=>{const ps=S.candidates.filter(c=>S.selected.includes(idOf(c))).map(xy).filter(Boolean).map(([x,y])=>[y,x]);if(ps.length===1)S.map.setView(ps[0],16,{animate:false});else if(ps.length)S.map.fitBounds(ps,{animate:false,padding:[70,70],maxZoom:16});});on('export-save','click',()=>exportFile($('export-format').value));
@@ -1381,7 +1407,14 @@ async function optimizeArea(epoch,signal,conditions=captureConditions(),{replay=
 async function pngFile(svg,name){const blob=new Blob([svg],{type:'image/svg+xml;charset=utf-8'}),url=URL.createObjectURL(blob);try{const image=new Image();await new Promise((resolve,reject)=>{image.onload=resolve;image.onerror=()=>reject(new Error('PNG 변환 오류'));image.src=url;});const canvas=document.createElement('canvas');canvas.width=image.naturalWidth;canvas.height=image.naturalHeight;const context=canvas.getContext('2d');context.fillStyle='white';context.fillRect(0,0,canvas.width,canvas.height);context.drawImage(image,0,0);const png=await new Promise(resolve=>canvas.toBlob(resolve,'image/png'));if(!png)throw new Error('PNG 변환 오류');download(png,'image/png',name+'.png');}finally{URL.revokeObjectURL(url);}}
 async function exportFile(type){
  if(!S.data||!S.result){message('분석 결과 없음');return;}const name=(S.areaId==='dongjak'?'동작구':S.dataName||'GIS').replace(/[\\/:*?"<>|]/g,'_').slice(0,60);
- if(type==='pdf'){openAnalysisReport();return;}
+ if(type==='pdf'){
+  if(!$('result-panel').hidden&&!$('journey-wrap').hidden){
+   const journey=window.JourneyCompare?.result();
+   if(journey)openJourneyReport(journey);
+   else message('여정 비교를 먼저 실행하세요.');
+  }else openAnalysisReport();
+  return;
+ }
  const data=S.data;
  if(['svg','png'].includes(type)&&S.analysisMode&&S.mapScope==='district'&&S.overviewLoading)await S.overviewRequest;
  if(S.data!==data||!S.result)return;

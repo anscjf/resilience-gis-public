@@ -150,6 +150,34 @@ jobs:
           print(json.dumps({'scenario_counts': [r['covered_sample_points'] for r in result['scenario_comparison']]}))
           PY
 
+      - name: Verify whole-journey paths and outdoor waiting
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+          base = 'http://127.0.0.1:17860'
+          with urllib.request.urlopen(base + '/api/journeys/dongjak/options', timeout=60) as response:
+              options = json.load(response)
+          assert any(place['kind'] == 'welfare' for place in options['destinations'])
+          payload = dict(area_id='dongjak', origin_id='demand_01', destination_id='cau_hospital',
+                         hub_ids=['hub_01', 'hub_13', 'hub_16'], condition='heat')
+          request = urllib.request.Request(base + '/api/journeys/compare', data=json.dumps(payload).encode(),
+                                          headers={'Content-Type': 'application/json'})
+          with urllib.request.urlopen(request, timeout=60) as response:
+              result = json.load(response)
+          routes = result['routes']
+          assert [route['id'] for route in routes] == ['transit', 'drt', 'hub_drt']
+          assert all(route['status'] == 'ok' and route['segments']['features'] for route in routes)
+          assert [route['metrics']['outdoor_wait_min'] for route in routes] == [14, 8, 0]
+          assert [route['metrics']['indoor_wait_min'] for route in routes] == [0, 0, 8]
+          assert routes[0]['metrics']['transfers'] == 1
+          assert routes[2]['hub_id'] == 'hub_01'
+          assert any(source.get('id') == 'seoul_bus_segment_times' for source in result['sources'])
+          for route, expected in zip(routes, (28.254, 15.107, 17.664)):
+              assert abs(route['metrics']['total_min'] - expected) < 0.005
+          print(json.dumps([route['metrics'] for route in routes]))
+          PY
+
       - name: Verify saved areas under free-instance memory limit
         run: |
           python3 - <<'PY'
