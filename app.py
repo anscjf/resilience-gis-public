@@ -330,7 +330,7 @@ def area_overview(area_id: str):
 @app.get('/api/areas/{area_id}')
 def area_bundle(area_id: str):
     try:
-        return clean_json(areas().bundle(area_id))
+        return JSONResponse(clean_json(areas().bundle(area_id)))
     except (KeyError, FileNotFoundError, ValueError) as exc:
         raise HTTPException(404, '지역 없음') from exc
 
