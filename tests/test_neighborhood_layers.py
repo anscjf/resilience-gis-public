@@ -123,11 +123,11 @@ class NeighborhoodScoringTests(unittest.TestCase):
             row.pop("neighborhood_context")
         weights = dict(demand=1, access_gap=0, slope=0, price=0, vehicle=0)
 
-        def prepared(raw, active_weights=weights):
+        def prepared(raw, active_weights=weights, **options):
             class GIS:
                 def get_candidate_context(self, payload):
                     return raw
-            return AIEngine(GIS())._prepare_context({"weights": active_weights})
+            return AIEngine(GIS())._prepare_context({"weights": active_weights, **options})
 
         regular = prepared(context)
         plain = prepared(baseline)
@@ -137,6 +137,14 @@ class NeighborhoodScoringTests(unittest.TestCase):
         self.assertEqual(basis["eligible_origin_count"], 2)
         self.assertEqual(basis["weighted_both_origin_count"], 1)
         self.assertEqual(basis["weighted_age_only_origin_count"], 1)
+        no_bonus = prepared(context, priority_demand_multiplier=1)
+        np.testing.assert_array_equal(no_bonus["demand_weights"], plain["demand_weights"])
+        disabled_bonus = no_bonus["demand_weight_basis"]["priority"]
+        self.assertEqual(disabled_bonus["qualifying_origin_count"], 2)
+        self.assertEqual(disabled_bonus["weighted_origin_count"], 0)
+        self.assertFalse(disabled_bonus["used_in_objective"])
+        larger_bonus = prepared(context, priority_demand_multiplier=3.5)
+        np.testing.assert_array_equal(larger_bonus["demand_weights"], [3.5, 3.5, 1, 1])
         disabled = prepared(context, {**weights, "demand": 0, "slope": 1})
         self.assertFalse(disabled["demand_weight_basis"]["priority"]["used_in_objective"])
         self.assertGreater(AIEngine._evaluate((1,), regular)["score"], AIEngine._evaluate((0,), regular)["score"])
@@ -145,8 +153,46 @@ class NeighborhoodScoringTests(unittest.TestCase):
         conditions = {condition: time for condition in ("normal", "heat", "ice")}
         service = PlanningService()
         robust, _, _ = service._fixed_site_comparison(regular, conditions, 10, 1)
-        unweighted, _, _ = service._fixed_site_comparison(plain, conditions, 10, 1)
+        unweighted, _, _ = service._fixed_site_comparison(no_bonus, conditions, 10, 1)
         self.assertEqual(robust["objective"], "maximin_weighted_sample_coverage")
         self.assertEqual(robust["rows"][0]["selected_ids"], ["b"])
         self.assertEqual(unweighted["rows"][0]["selected_ids"], ["a"])
         self.assertEqual(robust["rows"][0]["scenarios"]["ice"]["covered_priority_origin_count"], 2)
+
+    def test_social_mix_renormalizes_comparable_metrics_and_allows_zero(self):
+        context = {
+            "area_id": "area_fixture",
+            "candidates": [{"id": "a", "slope_deg": 1}, {"id": "b", "slope_deg": 2}],
+            "demand_points": [
+                {"id": str(i), "older_rate_pct": older, "registered_disability_rate_pct": disability}
+                for i, (older, disability) in enumerate([(10, 8), (20, 4), (30, 0)])
+            ],
+            "distance_matrix_m": [[100, None], [None, None], [None, 100]],
+        }
+
+        class GIS:
+            def get_candidate_context(self, payload):
+                return context
+
+        engine = AIEngine(GIS())
+        tuned = engine._prepare_context(dict(older_demand_weight=.75, disability_demand_weight=.25))
+        np.testing.assert_array_equal(tuned["demand_weights"], [1.25, 1.5, 1.75])
+        weights = tuned["demand_weight_basis"]["social_weights"]
+        self.assertEqual(weights["requested"], dict(older=.75, disability=.25, welfare=1))
+        self.assertEqual(weights["effective"], dict(older=.75, disability=.25, welfare=0))
+        self.assertEqual(set(weights["excluded"]), {"welfare"})
+
+        only_older = engine._prepare_context(dict(older_demand_weight=.25, disability_demand_weight=0))
+        np.testing.assert_array_equal(only_older["demand_weights"], [1, 1.5, 2])
+        weights = only_older["demand_weight_basis"]["social_weights"]
+        self.assertEqual(weights["effective"], dict(older=1, disability=0, welfare=0))
+        self.assertNotIn("disability", weights["excluded"])
+        no_social = engine._prepare_context(dict(older_demand_weight=0, disability_demand_weight=0,
+                                                 welfare_demand_weight=0))
+        np.testing.assert_array_equal(no_social["demand_weights"], [1, 1, 1])
+        self.assertEqual(no_social["demand_weight_basis"]["source_granularity"], "sample")
+
+        for field, value in [("older_demand_weight", 1.01), ("disability_demand_weight", -1),
+                             ("welfare_demand_weight", float("nan")), ("priority_demand_multiplier", 5.1)]:
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                engine._prepare_context({field: value})

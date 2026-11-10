@@ -35,6 +35,10 @@ FEATURE_LABELS = {
 FEATURE_KEYS = tuple(FEATURE_LABELS)
 DEFAULT_WEIGHTS = {"demand": 0.40, "access_gap": 0.30, "slope": 0.20,
                    "price": 0.10, "vehicle": 0.00}
+SOCIAL_DEMAND_METRICS = {"older": "older_rate_pct", "disability": "registered_disability_rate_pct",
+                         "welfare": "recipient_rate_pct"}
+DEMAND_WEIGHT_OPTIONS = ("older_demand_weight", "disability_demand_weight", "welfare_demand_weight",
+                         "priority_demand_multiplier")
 MAX_HUB_COUNT = 10
 EXACT_COMBINATION_LIMIT = 50_000
 SCORE_LABELS = {
@@ -318,17 +322,21 @@ def _neighborhood_prices(rows):
             np.asarray([row["price_n_transactions"] for row in rows], dtype=int), basis)
 
 
-def _neighborhood_priority(social, prices, base_weights):
+def _neighborhood_priority(social, prices, base_weights, multiplier):
     eligible = np.asarray([bool(s and p) for s, p in zip(social, prices)], dtype=bool)
-    weighted = np.asarray([s.get("social_class") == 2 and p.get("price_class") == 0
-                           for s, p in zip(social, prices)], dtype=bool) & (base_weights > 0)
+    qualifying = np.asarray([s.get("social_class") == 2 and p.get("price_class") == 0
+                             for s, p in zip(social, prices)], dtype=bool)
+    weighted = qualifying & (base_weights > 0) & (multiplier > 1)
     age_only = np.asarray([s.get("social_unit") == "administrative_dong_age" for s in social], dtype=bool)
-    return weighted, {
+    return qualifying, weighted, {
         "rule": "local_high_social_low_legal_dong_price",
-        "multiplier": PRIORITY_MULTIPLIER,
+        "multiplier": multiplier,
         "eligible_origin_count": int(eligible.sum()),
         "eligible_both_origin_count": int((eligible & ~age_only).sum()),
         "eligible_age_only_origin_count": int((eligible & age_only).sum()),
+        "qualifying_origin_count": int(qualifying.sum()),
+        "qualifying_both_origin_count": int((qualifying & ~age_only).sum()),
+        "qualifying_age_only_origin_count": int((qualifying & age_only).sum()),
         "weighted_origin_count": int(weighted.sum()),
         "weighted_both_origin_count": int((weighted & ~age_only).sum()),
         "weighted_age_only_origin_count": int((weighted & age_only).sum()),
@@ -524,13 +532,33 @@ class AIEngine:
         base_weight = np.array([_finite(d.get("weight", 1), "표본 가중치") for d in demands])
         if np.any(base_weight < 0) or base_weight.sum() <= 0:
             raise ValueError("표본 가중치는 음수가 아니며 합이 양수여야 합니다.")
-        social_adjustment = (1 + np.column_stack(social_columns).mean(axis=1)
-                             if social_columns else np.ones_like(base_weight))
-        priority_origins, priority_basis = np.zeros(len(demands), dtype=bool), None
+        social_requested = {key: _finite(payload.get(f"{key}_demand_weight", 1.0), f"{key} 수요 가중치")
+                            for key in SOCIAL_DEMAND_METRICS}
+        if any(not 0 <= weight <= 1 for weight in social_requested.values()):
+            raise ValueError("고령·장애·수급 수요 가중치는 각각 0~1 범위여야 합니다.")
+        multiplier = _finite(payload.get("priority_demand_multiplier", PRIORITY_MULTIPLIER), "우선 표본 가중 배수")
+        if not 1 <= multiplier <= 5:
+            raise ValueError("우선 표본 가중 배수는 1~5 범위여야 합니다.")
+        observed_columns = dict(zip(available_social, social_columns))
+        applied_social = {key: social_requested[key] for key, metric in SOCIAL_DEMAND_METRICS.items()
+                          if metric in observed_columns and social_requested[key] > 0}
+        applied_total = sum(applied_social.values())
+        social_effective = {key: applied_social[key] / applied_total if key in applied_social else 0.0
+                            for key in SOCIAL_DEMAND_METRICS}
+        social_adjustment = np.ones_like(base_weight)
+        if applied_social:
+            columns = np.column_stack([observed_columns[SOCIAL_DEMAND_METRICS[key]] for key in applied_social])
+            # Retain the original arithmetic for equal weights, including the report defaults.
+            if len(set(applied_social.values())) == 1:
+                social_adjustment += columns.mean(axis=1)
+            else:
+                social_adjustment += np.average(columns, axis=1, weights=[social_effective[key] for key in applied_social])
+        qualifying_origins = np.zeros(len(demands), dtype=bool)
+        priority_origins, priority_basis = qualifying_origins, None
         if neighborhood_scope:
-            priority_origins, priority_basis = _neighborhood_priority(
-                local_social, [_linked_price(d) for d in demands], base_weight)
-            social_adjustment[priority_origins] *= PRIORITY_MULTIPLIER
+            qualifying_origins, priority_origins, priority_basis = _neighborhood_priority(
+                local_social, [_linked_price(d) for d in demands], base_weight, multiplier)
+            social_adjustment[priority_origins] *= multiplier
         demand_weights = base_weight * social_adjustment
         excluded = {}
         raw_gaps = [_metric(d, "station_gap_pct", "access_gap_pct") for d in demands]
@@ -632,20 +660,25 @@ class AIEngine:
         if total_weight <= 0:
             raise NoObservedCriteriaError("가중치를 준 모든 기준의 실제자료가 미확보입니다. 확보된 기준에 양의 가중치를 지정하세요.")
         weights = {k: v / total_weight for k, v in weights.items()}
-        demand_mode = ("neighborhood_weighted" if local_columns
-                       else "county_weighted" if county_date is not None
+        demand_mode = ("neighborhood_weighted" if local_columns and applied_social
+                       else "county_weighted" if county_date is not None and applied_social
                        else "neighborhood_priority" if priority_origins.any()
-                       else "social_weighted" if available_social
+                       else "social_weighted" if applied_social
                        else "unweighted_fallback" if np.allclose(base_weight, 1.0)
                        else "observed_base_sample_weights")
         demand_weight_basis = {
             'source_granularity': ('administrative_dong' if len(local_columns) > 1
                                    else 'administrative_dong_age' if local_columns
                                    else 'county' if county_date is not None
-                                   else 'administrative_dong' if available_social else 'sample'),
-            'reference_date': local_date or county_date,
-            'county_region_codes': county_codes,
+                                   else 'administrative_dong') if applied_social else 'sample',
+            'reference_date': (local_date or county_date) if applied_social else None,
+            'county_region_codes': county_codes if applied_social else [],
             'distinguishes_origins': bool(np.ptp(social_adjustment) > 1e-12),
+            'social_weights': {
+                'requested': social_requested, 'effective': social_effective,
+                'excluded': {key: missing_metrics.get(metric, '동일 공간단위의 비교 가능한 관측값 없음')
+                             for key, metric in SOCIAL_DEMAND_METRICS.items() if metric not in observed_columns},
+            },
         }
         if priority_basis is not None:
             priority_basis["used_in_objective"] = bool(priority_origins.any() and (weights["demand"] or weights["access_gap"]))
@@ -656,8 +689,8 @@ class AIEngine:
                               "effective_weight": weights[key],
                               "reason": excluded.get(key),
                               "label": ("동네 우선 표본출발점 도달률" if key == "demand" and priority_origins.any()
-                                        else "시군구 지표 가중 표본출발점 도달률" if key == "demand" and county_date is not None
-                                        else "표본도달률" if key == "demand" and not available_social else SCORE_LABELS[key])}
+                                        else "시군구 지표 가중 표본출발점 도달률" if key == "demand" and demand_mode == "county_weighted"
+                                        else "표본도달률" if key == "demand" and not applied_social else SCORE_LABELS[key])}
                         for key in DEFAULT_WEIGHTS}
         if price_weight_basis['source_granularity'] == 'county':
             availability['price']['label'] = '시군구 아파트 단위가격 상대점수'
@@ -673,6 +706,7 @@ class AIEngine:
                 "criterion_availability": availability, "demand_mode": demand_mode,
                 "demand_weight_basis": demand_weight_basis,
                 "priority_origins": priority_origins,
+                "qualifying_origins": qualifying_origins,
                 "available_social_metrics": available_social, "missing_social_metrics": missing_metrics}
         if payload.get("prefer_outside_station_500m", False):
             bootstrap = self.gis.bootstrap()
@@ -1095,6 +1129,7 @@ class AIEngine:
                      "basis": "실제 주거도로 표본출발점; 개별 거주자 수가 아님"}
             if c["demand_weight_basis"].get("priority"):
                 props["priority_weighted"] = bool(c["priority_origins"][i])
+                props["priority_qualifying"] = bool(c["qualifying_origins"][i])
             coverage_features.append({"type": "Feature", "geometry": {"type": "Point", "coordinates": [lon, lat]},
                                       "properties": props})
             if covered:
@@ -1107,7 +1142,7 @@ class AIEngine:
         assumptions = list(c["raw"].get("assumptions") or []) + [
             "후보는 실제 도로 노드 기반의 현장조사 후보이며 유휴공간·소유권·임대 가능성이 확인된 건물이 아닙니다.",
             "도달률은 실제 주거도로 표본출발점의 시나리오 도달률이며 주민 수나 이동약자 수의 도달률이 아닙니다.",
-            "사회 가중치는 모든 표본에 실제 관측된 사회지표만 정규화한 평균에 1을 더합니다. 확보 지표가 없으면 기본 표본가중치만 사용합니다.",
+            "사회 가중치는 모든 표본에서 비교 가능한 관측지표를 정규화하고, 설정 비중을 적용한 평균에 1을 더합니다. 적용할 지표가 없으면 기본 표본가중치를 사용합니다.",
             "수급률과 등록장애율은 독립 인구가 아니므로 인원을 합산하지 않습니다.",
             "거점까지 최소 네트워크 거리로 출발점마다 한 번만 편익을 산정하여 중복 권역을 중복 계산하지 않습니다.",
             "주택가격은 지역 아파트 실거래 단위가격으로 개별 유휴공간의 임대료·매입비가 아닙니다.",
@@ -1120,8 +1155,9 @@ class AIEngine:
             assumptions.append("동작구의 포장 통계를 이 지역의 후보·표본에 대입하지 않습니다. 시군구 집계가 제공되면 해당 집계단위의 참고지표이며 동별·개인별 분포가 아닙니다.")
         if c['demand_mode'] == 'county_weighted':
             assumptions.append('같은 연도와 출처의 시군구 지표로 기본 사회가중치를 계산합니다.')
-        if c["demand_weight_basis"].get("priority", {}).get("used_in_objective"):
-            assumptions.append('관측된 행정동 사회지표가 높고 관측된 법정동 가격이 낮은 구역의 출발점에는 기존 표본 가중치를 2배로 적용합니다. 행정동에 고령자료만 있는 곳의 사회지표는 고령 비율입니다.')
+        priority = c["demand_weight_basis"].get("priority")
+        if priority and priority["used_in_objective"]:
+            assumptions.append(f'관측된 행정동 사회지표가 높고 관측된 법정동 가격이 낮은 구역의 출발점에는 표본 가중치를 {priority["multiplier"]:g}배 적용합니다. 행정동에 고령자료만 있는 곳의 사회지표는 고령 비율입니다.')
         if c['price_weight_basis']['source_granularity'] == 'county':
             assumptions.append('동일 기간·출처의 시군구 아파트 단위가격으로 비교합니다. 같은 시군구의 후보에는 같은 가격 점수를 적용합니다.')
         if payload.get("condition", "normal") != "normal":
@@ -1160,8 +1196,9 @@ class AIEngine:
                                  "sample_coverage_pct": round(100 * result["covered_n"] / len(c["demands"]), 4),
                                  "social_weighted_sample_coverage_pct": round(100 * result["components"]["demand"], 4),
                                  "mean_covered_network_distance_m": result["mean_distance_m"],
-                                 **({"covered_priority_origin_count": int((result["covered"] & c["priority_origins"]).sum())}
-                                    if c["demand_weight_basis"].get("priority") else {})},
+                                 **({"covered_priority_origin_count": int((result["covered"] & c["priority_origins"]).sum()),
+                                     "covered_qualifying_origin_count": int((result["covered"] & c["qualifying_origins"]).sum())}
+                                    if priority else {})},
             "summary": f"{m}개 실제 도로 후보 중 {k}개를 선정했습니다. {len(c['demands'])}개 표본출발점 중 {result['covered_n']}개가 네트워크 보행반경 {c['radius']:.0f}m 안에 있습니다.",
             "method": {"algorithm": actual_algorithm, "scope": scope, "seed": seed,
                        "population": population_size, "generations_requested": generations,
@@ -1178,7 +1215,7 @@ class AIEngine:
                        "missing_social_metrics": c["missing_social_metrics"],
                        "missing_data_rule": "누락 관측값은 0·0.5로 대입하지 않음. 해당 기준의 가중치를 0으로 제외한 뒤 남은 요청 가중치의 합으로 재정규화. 일부 후보만 누락해도 그 기준을 전체 비교에서 제외하여 점수 기준을 통일.",
                        "demand_weighting_mode": ("local_priority_weighted" if c["priority_origins"].any()
-                                                 else "observed_social_indicators" if c["available_social_metrics"]
+                                                 else "observed_social_indicators" if any(c["demand_weight_basis"]["social_weights"]["effective"].values())
                                                  else "base_sample_weights_only"),
                        "score_scopes": {"candidate_single_score": "한 후보만 설치한 경우의 동일 목적함수 점수",
                                         "combination_objective_score": "선정한 k개 후보의 중복 없는 표본 도달편익과 평균 부지 적합도의 점수",
@@ -1195,9 +1232,9 @@ class AIEngine:
                                                 "weighted_contributions": "각 기준 정규화값×사용자 가중치×100; 합은 해당 점수와 일치",
                                                 "station_distance_m": "기본 보행망의 최근접역 거리; 기후·휠체어 제한별 재계산 값이 아님"},
                        "criteria_formulas": {
-                           "social_weight": ("기본 사회가중치에 관측된 고사회지표·저가격 표본만 2배 적용"
-                                             if c["demand_weight_basis"].get("priority")
-                                             else "q_i=기본표본가중치×[1+mean(모든 표본에 관측된 사회지표의 norm)]; 지표가 없으면 q_i=기본표본가중치"),
+                           "social_weight": "q_i=기본표본가중치×[1+Σ(사회지표 적용비중×정규화 관측값)]"
+                                            + (f"; 고사회지표·저가격 조건 충족 시 {priority['multiplier']:g}배"
+                                               if priority and priority['multiplier'] > 1 else ""),
                            "covered": "c_i=1[min_j∈선정후보(network_distance_ij)≤radius_m]",
                            "demand": "Σ(q_i×c_i)/Σq_i",
                            "access_gap": "Σ(q_i×역500m면적공백률_i×c_i)/Σ(q_i×역500m면적공백률_i)",

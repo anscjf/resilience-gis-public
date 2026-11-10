@@ -7,7 +7,9 @@ const BIVARIATE=[['#e5e5e5','#abdcdc','#55b9b5'],['#dfb0d0','#aaa9cd','#568fb1']
 const SLOPE_ALPHA=[.01,.065,.13,.22,.32];
 const SLOPE_LABELS=['0~3°','3~6°','6~10°','10~15°','15° 이상'];
 const SUPPORT_KEYS=['bus_stops','heat_shelters','cold_shelters','terrain_aspect'];
-const PLANNING_KEYS=['selection_strategy','travel_mode','threshold_min','condition','mobility','heat_speed_factor','ice_restriction','ice_slope_threshold_deg','wheelchair_max_slope_deg','transit_mode','prefer_outside_station_500m'];
+const DEMAND_METRICS=['older','disability','welfare'];
+const DEMAND_WEIGHT_KEYS=DEMAND_METRICS.map(metric=>metric+'_demand_weight');
+const PLANNING_KEYS=['selection_strategy','travel_mode','threshold_min','condition','mobility','heat_speed_factor','ice_restriction','ice_slope_threshold_deg','wheelchair_max_slope_deg','transit_mode','prefer_outside_station_500m','priority_demand_multiplier',...DEMAND_WEIGHT_KEYS];
 const CONDITION_NAMES={normal:'평상시',heat:'폭염',ice:'결빙'};
 const VIEW_LAYER_KEYS=['basemap','roads','buildings','landmarks','candidates','terrain','buffers','boundary','stations','social','prices'];
 const MAX_HUB_COUNT=10;
@@ -149,9 +151,10 @@ function priorityCalculationCaption(){
  if(priority.weighted_origin_count>0){
   const covered=num(S.result?.coverage_metrics?.covered_priority_origin_count);
   const count=fmt(priority.weighted_origin_count);
-  const weight=priority.used_in_objective?'수요 '+fmt(priority.multiplier)+'배':'현재 평가 비중에서 미반영';
+  const weight=priority.used_in_objective?'수요 '+priority.multiplier+'배':'현재 평가 비중에서 미반영';
   return '우선 표본 '+(covered===null?count+'곳':fmt(covered)+'/'+count+'곳 도달')+' · '+weight;
  }
+ if(priority.qualifying_origin_count>0)return '우선 표본 '+fmt(priority.qualifying_origin_count)+'곳 · 기본 배율 1배';
  return priority.eligible_origin_count>0?'입지 계산 반경 안에 우선 표본 없음':'입지 계산 반경 안에 두 지표 동시 관측 표본 없음';
 }
 function priceLegendRanges(){
@@ -876,8 +879,27 @@ function sameCenter(a,b){return !!a&&!!b&&Math.abs(a.lat-b.lat)<.000002&&Math.ab
 function selectedRadius(){return $('area-radius').value==='loaded'?(num(S.collectionRequest?.radius_m)??num(S.data?.radius_m)??1200):Number($('area-radius').value);}
 function collectionTarget(){return S.center?{lat:S.center.lat,lon:S.center.lon,radius_m:selectedRadius(),region_name:S.centerName}:null;}
 function canReuseCollection(target=collectionTarget()){if(!S.data||!S.areaId||!sameCenter(target,S.collectionRequest))return false;return $('area-radius').value==='loaded'||Math.abs(target.radius_m-(S.collectionRequest?.radius_m??-1))<1;}
-function captureConditions(){return {hub_count:Number($('hub-count').value),radius_m:Number($('walk-radius').value),weights:Object.fromEntries(CRITERIA.map(k=>[k,Math.max(0,Number($('weight-'+k).value)||0)])),algorithm:$('algorithm').value,seed:42,population:60,generations:60,selection_strategy:$('selection-strategy').value,travel_mode:$('travel-mode').value,threshold_min:Number($('threshold-min').value),condition:$('condition').value,mobility:$('mobility').value,heat_speed_factor:Number($('heat-speed-factor').value),ice_restriction:$('ice-restriction').value,ice_slope_threshold_deg:Number($('ice-slope-threshold').value),wheelchair_max_slope_deg:num($('wheelchair-max-slope').value),transit_mode:$('transit-mode').value,prefer_outside_station_500m:$('prefer-outside-station').checked};}
-function payloadFrom(conditions,areaId=S.areaId){const payload=clone(conditions),enabled=criteriaEnabled();if(!Number.isFinite(payload.radius_m)||payload.radius_m<100||payload.radius_m>1500)throw new Error('보행 거리는 100~1,500m로 입력하세요.');if(!Number.isFinite(payload.threshold_min)||payload.threshold_min<1||payload.threshold_min>60)throw new Error('도달 시간은 1~60분으로 입력하세요.');if(!Number.isFinite(payload.heat_speed_factor)||payload.heat_speed_factor<=0||payload.heat_speed_factor>1)throw new Error('폭염 속도계수는 0보다 크고 1 이하로 입력하세요.');if(!Number.isFinite(payload.ice_slope_threshold_deg)||payload.ice_slope_threshold_deg<=0||payload.ice_slope_threshold_deg>=90)throw new Error('급경사 기준을 확인하세요.');if(payload.wheelchair_max_slope_deg!==null&&(payload.wheelchair_max_slope_deg<=0||payload.wheelchair_max_slope_deg>=90))throw new Error('경사 제외 기준을 확인하세요.');CRITERIA.forEach(k=>{if(!enabled[k])payload.weights[k]=0;});const sum=Object.values(payload.weights).reduce((a,b)=>a+b,0);if(!sum)throw new Error('평가 비중 0');CRITERIA.forEach(k=>payload.weights[k]/=sum);return {area_id:areaId,...payload};}
+function captureDemandWeights(){
+ const fields=Object.fromEntries(DEMAND_METRICS.map(metric=>[metric+'_demand_weight',Number($('demand-'+metric).value)/100]));
+ return {...fields,priority_demand_multiplier:Number($('demand-priority').value)};
+}
+function captureConditions(){return {hub_count:Number($('hub-count').value),radius_m:Number($('walk-radius').value),weights:Object.fromEntries(CRITERIA.map(k=>[k,Math.max(0,Number($('weight-'+k).value)||0)])),algorithm:$('algorithm').value,seed:42,population:60,generations:60,selection_strategy:$('selection-strategy').value,travel_mode:$('travel-mode').value,threshold_min:Number($('threshold-min').value),condition:$('condition').value,mobility:$('mobility').value,heat_speed_factor:Number($('heat-speed-factor').value),ice_restriction:$('ice-restriction').value,ice_slope_threshold_deg:Number($('ice-slope-threshold').value),wheelchair_max_slope_deg:num($('wheelchair-max-slope').value),transit_mode:$('transit-mode').value,prefer_outside_station_500m:$('prefer-outside-station').checked,...captureDemandWeights()};}
+function payloadFrom(conditions,areaId=S.areaId){
+ const payload=clone(conditions),enabled=criteriaEnabled();
+ if(!Number.isFinite(payload.radius_m)||payload.radius_m<100||payload.radius_m>1500)throw new Error('보행 거리는 100~1,500m로 입력하세요.');
+ if(!Number.isFinite(payload.threshold_min)||payload.threshold_min<1||payload.threshold_min>60)throw new Error('도달 시간은 1~60분으로 입력하세요.');
+ if(!Number.isFinite(payload.heat_speed_factor)||payload.heat_speed_factor<=0||payload.heat_speed_factor>1)throw new Error('폭염 속도계수는 0보다 크고 1 이하로 입력하세요.');
+ if(!Number.isFinite(payload.ice_slope_threshold_deg)||payload.ice_slope_threshold_deg<=0||payload.ice_slope_threshold_deg>=90)throw new Error('급경사 기준을 확인하세요.');
+ if(payload.wheelchair_max_slope_deg!==null&&(payload.wheelchair_max_slope_deg<=0||payload.wheelchair_max_slope_deg>=90))throw new Error('경사 제외 기준을 확인하세요.');
+ if(DEMAND_WEIGHT_KEYS.some(key=>!Number.isFinite(payload[key])||payload[key]<0||payload[key]>1))throw new Error('수요 세부 비중은 0~100으로 입력하세요.');
+ const multiplier=payload.priority_demand_multiplier;
+ if(!Number.isFinite(multiplier)||multiplier<1||multiplier>5)throw new Error('우선 표본 배율은 1~5배로 입력하세요.');
+ CRITERIA.forEach(key=>{if(!enabled[key])payload.weights[key]=0;});
+ const sum=Object.values(payload.weights).reduce((a,b)=>a+b,0);
+ if(!sum)throw new Error('평가 비중 0');
+ CRITERIA.forEach(key=>payload.weights[key]/=sum);
+ return {area_id:areaId,...payload};
+}
 function optimizePayload(){return payloadFrom(captureConditions());}
 function conditionsEqual(a,b){if(!a||!b||a.area_id!==b.area_id||a.hub_count!==b.hub_count||a.radius_m!==b.radius_m||a.algorithm!==b.algorithm||PLANNING_KEYS.some(key=>(a[key]??null)!==(b[key]??null)))return false;const enabled=criteriaEnabled(),activeWeights=p=>{const weights=Object.fromEntries(CRITERIA.map(k=>[k,enabled[k]?(p.weights[k]||0):0])),sum=Object.values(weights).reduce((x,y)=>x+y,0);return Object.fromEntries(CRITERIA.map(k=>[k,sum?weights[k]/sum:0]));},aw=activeWeights(a),bw=activeWeights(b);return CRITERIA.every(k=>Math.abs(aw[k]-bw[k])<1e-8);}
 function updateClimateControls(source=null){
@@ -899,7 +921,7 @@ function updateClimateControls(source=null){
  $('condition-label').textContent=robust?'지도 기후':'기후 조건';
  $('weight-settings-label').textContent=robust?'비교용 평가 비중':'평가 비중';
  $('scenario-short').textContent=CONDITION_NAMES[condition]+' · '+(time?fmt($('threshold-min').value)+'분':'거리');
- $('label-access_gap').textContent=$('transit-mode').value==='combined'?'대중교통 접근':'역 접근';
+ $('label-access_gap').textContent=$('transit-mode').value==='combined'?'역·버스 공백':'역 공백';
  if(source==='ice-slope-threshold'&&S.data){drawSupportLayers();applyLayers();renderLegend();}
 }
 function configureHubCount(){
@@ -1058,7 +1080,7 @@ function init(){
  S.map.on('click',e=>{if(S.pickMode){setPickMode(false);chooseCenter(e.latlng.lat,e.latlng.lng,e.latlng.lat.toFixed(5)+', '+e.latlng.lng.toFixed(5),false);}});
  S.map.on('mousemove',e=>$('coordinates').textContent=e.latlng.lng.toFixed(5)+', '+e.latlng.lat.toFixed(5));S.map.on('zoomend',()=>{if(S.data){applyLayers();drawLabels();drawCandidateMarkers();}});
  on('search-form','submit',e=>{e.preventDefault();searchRegions();});on('saved-area','change',()=>{const area=$('saved-area').value;if(area!=='custom')loadCached(area);});on('pick-center','click',()=>setPickMode(!S.pickMode));on('area-radius','change',()=>{drawAreaCircle();refreshState();});on('analyze-button','click',analyze);
- ['hub-count','walk-radius','algorithm',...CRITERIA.map(k=>'weight-'+k)].forEach(id=>{on(id,'input',refreshState);on(id,'change',refreshState);});
+ ['hub-count','walk-radius','algorithm','demand-priority',...DEMAND_METRICS.map(key=>'demand-'+key),...CRITERIA.map(k=>'weight-'+k)].forEach(id=>{on(id,'input',refreshState);on(id,'change',refreshState);});
  on('prefer-outside-station','change',refreshState);
  ['selection-strategy','travel-mode','threshold-min','condition','mobility','heat-speed-factor','ice-restriction','ice-slope-threshold','wheelchair-max-slope','transit-mode'].forEach(id=>{const change=()=>{updateClimateControls(id);refreshState();};on(id,'input',change);on(id,'change',change);});
  on('compare-button','click',()=>compareConditions($('fixed-comparison-wrap').hidden?'comparison':'fixed'));
@@ -1121,7 +1143,7 @@ async function loadReportCase(){
   'threshold-min':10,'condition':'normal','mobility':'standard','heat-speed-factor':0.8,
   'ice-restriction':'north_facing_steep','ice-slope-threshold':10,'wheelchair-max-slope':'',
   'transit-mode':'combined','weight-demand':40,'weight-access_gap':30,'weight-slope':20,
-  'weight-price':10,'weight-vehicle':0};
+  'weight-price':10,'weight-vehicle':0,'demand-older':100,'demand-disability':100,'demand-welfare':100,'demand-priority':2};
  Object.entries(inputs).forEach(([id,value])=>{$(id).value=value;});
  $('prefer-outside-station').checked=false;
  updateClimateControls();
@@ -1133,7 +1155,15 @@ function configureCriteria(){
  const enabled=criteriaEnabled();
  CRITERIA.forEach(key=>{const input=$('weight-'+key);input.disabled=!enabled[key];input.closest('.weight-row')?.classList.toggle('disabled',!enabled[key]);});
  const demand=S.result?.demand_weight_basis?.source_granularity;
- $('label-demand').textContent=demand==='county'?'시군구 수요':demand==='administrative_dong'?'행정동 수요':S.availability.social?'수요':'표본 도달';
+ $('label-demand').textContent=demand==='county'?'시군구 수요':demand==='administrative_dong'?'행정동 수요':demand==='administrative_dong_age'?'행정동 고령 수요':S.availability.social?'수요':'표본 도달';
+ const mix=S.result?.demand_weight_basis?.social_weights;
+ DEMAND_METRICS.forEach(metric=>{
+  const input=$('demand-'+metric),excluded=mix?.excluded?.[metric];
+  input.disabled=Boolean(excluded);
+  input.title=excluded||'';
+  $('applied-'+metric).textContent=mix&&!excluded?fmt(100*mix.effective[metric],1):'—';
+ });
+ $('demand-priority').disabled=!!S.result&&!S.result.demand_weight_basis?.priority;
  const price=S.result?.price_weight_basis?.source_granularity;
  document.querySelector('label[for="weight-price"]').textContent=price==='legal_dong'?'법정동 가격':price==='county'?'시군구 가격':'주택가격';
 }

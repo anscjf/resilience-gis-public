@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>입지 분석</title><link rel="stylesheet" href="/static/vendor/leaflet.css"><link rel="stylesheet" href="/static/control.css?v=studio-3.7.0"><script defer src="/static/vendor/leaflet.js"></script><script defer src="/static/control.js?v=studio-3.7.0"></script></head>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>입지 분석</title><link rel="stylesheet" href="/static/vendor/leaflet.css"><link rel="stylesheet" href="/static/control.css?v=studio-3.7.0"><script defer src="/static/vendor/leaflet.js"></script><script defer src="/static/control.js?v=studio-3.8.0"></script></head>
 <body>
 <aside class="control-panel" aria-label="분석 조작 패널">
   <header class="panel-heading"><h1>입지 분석</h1><span id="load-status" role="status">준비</span><button id="panel-close" aria-label="조작 패널 접기">×</button></header>
@@ -32,9 +32,15 @@
           <div class="weight-row"><label for="weight-demand" id="label-demand">수요</label><input id="weight-demand" type="number" min="0" max="100" value="40"><output id="effective-demand">—</output></div>
           <div class="weight-row"><label for="weight-access_gap" id="label-access_gap">역 접근</label><input id="weight-access_gap" type="number" min="0" max="100" value="30"><output id="effective-access_gap">—</output></div>
           <div class="weight-row"><label for="weight-slope">경사</label><input id="weight-slope" type="number" min="0" max="100" value="20"><output id="effective-slope">—</output></div>
-          <div class="weight-row"><label for="weight-price">가격</label><input id="weight-price" type="number" min="0" max="100" value="10"><output id="effective-price">—</output></div>
-          <div class="weight-row"><label for="weight-vehicle">차량</label><input id="weight-vehicle" type="number" min="0" max="100" value="0"><output id="effective-vehicle">—</output></div>
+          <div class="weight-row"><label for="weight-price">주택가격</label><input id="weight-price" type="number" min="0" max="100" value="10"><output id="effective-price">—</output></div>
+          <div class="weight-row"><label for="weight-vehicle">차량 접근</label><input id="weight-vehicle" type="number" min="0" max="100" value="0"><output id="effective-vehicle">—</output></div>
         </div><div class="field-row"><label for="algorithm">계산</label><select id="algorithm"><option value="genetic">유전 + 전수</option><option value="exact">전수</option></select></div></details>
+        <details class="weight-settings"><summary>수요 세부 비중</summary><div class="weight-table">
+          <div class="weight-head"><span></span><span>입력</span><span>적용 %</span></div>
+          <div class="weight-row"><label for="demand-older">고령</label><input id="demand-older" type="number" min="0" max="100" value="100"><output id="applied-older">—</output></div>
+          <div class="weight-row"><label for="demand-disability">등록장애</label><input id="demand-disability" type="number" min="0" max="100" value="100"><output id="applied-disability">—</output></div>
+          <div class="weight-row"><label for="demand-welfare">기초생활수급</label><input id="demand-welfare" type="number" min="0" max="100" value="100"><output id="applied-welfare">—</output></div>
+        </div><div class="field-row"><label for="demand-priority" title="고령·장애 상대지표가 높고 주택가격이 낮은 구역의 표본 수요 배율">우선 표본 배율</label><div class="unit-input"><input id="demand-priority" type="number" min="1" max="5" step="0.1" value="2"><span>배</span></div></div></details>
       </section>
     </div>
     <div id="layer-controls" hidden>

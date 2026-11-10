@@ -18,7 +18,7 @@ import networkx as nx
 import numpy as np
 from scipy.spatial import cKDTree
 
-from ai_engine import (DEFAULT_WEIGHTS, EXACT_COMBINATION_LIMIT, MAX_HUB_COUNT, NoObservedCriteriaError,
+from ai_engine import (DEFAULT_WEIGHTS, DEMAND_WEIGHT_OPTIONS, EXACT_COMBINATION_LIMIT, MAX_HUB_COUNT, NoObservedCriteriaError,
                        combination_batches, greedy_swap_site_sets, set_station_buffer_reach,
                        station_buffer_preference)
 from climate_accessibility import build_time_graph
@@ -263,6 +263,8 @@ class PlanningService:
                 if context.get('demand_weight_basis', {}).get('priority'):
                     scenarios[condition]['covered_priority_origin_count'] = int(
                         (covered & context['priority_origins']).sum())
+                    scenarios[condition]['covered_qualifying_origin_count'] = int(
+                        (covered & context['qualifying_origins']).sum())
             worst = min(value['weighted_coverage_pct'] for value in scenarios.values())
             station = station_buffer_preference(context, columns)
             return {'id': row_id, 'name': name, 'selected_ids': [candidate_ids[i] for i in columns],
@@ -352,6 +354,7 @@ class PlanningService:
         demand_only = {key: float(key == 'demand') for key in KEYS}
         requested_weights = {**DEFAULT_WEIGHTS, **(payload.get('weights') or {})}
         c = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard', 'weights': demand_only,
+                                 **{key: payload[key] for key in DEMAND_WEIGHT_OPTIONS if key in payload},
                                  'prefer_outside_station_500m': payload.get('prefer_outside_station_500m', False)})
         raw = c['raw']; demands, candidates = c['demands'], c['candidates']
         m = len(candidates); k = int(payload.get('hub_count', 1))
@@ -449,10 +452,11 @@ class PlanningService:
             properties = {'id': demand['id'], 'name': demand.get('name'), 'covered': bool(covered[i]),
                           'candidate_id': candidate['id'] if path else None, 'travel_time_min': time_min,
                           'network_distance_m': distance_m, 'population': None,
+                          'sample_weight': float(c['demand_weights'][i]),
                           'transit_time_min': _finite(transit_times.get(demand['node_id']))}
             if priority:
                 properties.update(priority_weighted=bool(c['priority_origins'][i]),
-                                  sample_weight=float(c['demand_weights'][i]))
+                                  priority_qualifying=bool(c['qualifying_origins'][i]))
             origin_features.append({'type': 'Feature', 'geometry': {'type': 'Point',
                 'coordinates': [demand['lon'], demand['lat']]}, 'properties': properties})
             if covered[i] and path:
@@ -491,7 +495,7 @@ class PlanningService:
         if c['demand_mode'] == 'county_weighted':
             assumptions.append('같은 연도와 출처의 시군구 지표로 기본 사회가중치를 계산한다.')
         if priority and priority['used_in_objective']:
-            assumptions.append('관측된 행정동 사회지표가 높고 관측된 법정동 가격이 낮은 구역의 출발점에는 기존 표본 가중치를 2배로 적용한다. 행정동에 고령자료만 있는 곳의 사회지표는 고령 비율이다.')
+            assumptions.append(f'관측된 행정동 사회지표가 높고 관측된 법정동 가격이 낮은 구역의 출발점에는 표본 가중치를 {priority["multiplier"]:g}배 적용한다. 행정동에 고령자료만 있는 곳의 사회지표는 고령 비율이다.')
         if station:
             assumptions.append('표본에 도달할 수 있고 역 대표좌표에서 직선거리 500m 밖임이 확인된 거점 수를 먼저 최대화한다. 그 수가 같은 조합끼리 기존 평가점수를 비교한다.')
             if is_robust:
@@ -523,7 +527,9 @@ class PlanningService:
                 'timed_covered_sample_points': len(assigned_times),
                 'mean_covered_time_min': float(np.mean(assigned_times)) if assigned_times else None,
                 'mean_covered_network_distance_m': float(np.mean(assigned_lengths)) if assigned_lengths else None,
-                **({'covered_priority_origin_count': int((covered & c['priority_origins']).sum())} if priority else {})},
+                **({'covered_priority_origin_count': int((covered & c['priority_origins']).sum()),
+                    'covered_qualifying_origin_count': int((covered & c['qualifying_origins']).sum())}
+                   if priority else {})},
             'summary': f'{m}개 후보 중 {k}개 · 출발 표본 {len(demands)}개 중 {int(covered.sum())}개 · {threshold:g}{"분" if unit == "min" else "m"}',
             'method': {'algorithm': search['algorithm'], 'unit': unit, 'selection_strategy': strategy,
                 'scope': ('세 기후조건을 고려한 연중 고정 강건입지' if is_robust
@@ -569,7 +575,9 @@ class PlanningService:
                 if condition == base.get('condition', 'normal'):
                     baseline = result
             area = base.get('area_id', 'dongjak')
+            demand_options = {key: payload[key] for key in DEMAND_WEIGHT_OPTIONS if key in payload}
             context = ai._prepare_context({'area_id': area, 'condition': 'normal', 'mobility': 'standard',
+                                           **demand_options,
                                            'prefer_outside_station_500m': payload.get('prefer_outside_station_500m', False)})
             time_matrices = self._scenario_times(gis, base, self.support(gis, area), context['raw'])
             benchmarks = [('normal_fixed', '평상시 선정 고정', scenarios[0]['selected_ids']),
@@ -590,7 +598,7 @@ class PlanningService:
             try:
                 legacy = ai.optimize({key: payload[key] for key in
                                       ('area_id', 'hub_count', 'radius_m', 'weights', 'prefer_outside_station_500m')
-                                      if key in payload} | {'algorithm': 'exact'})
+                                      if key in payload} | demand_options | {'algorithm': 'exact'})
                 legacy_row = self._row(legacy_name, legacy)
             except NoObservedCriteriaError:
                 legacy_row = {'name': legacy_name + ' · 자료 미확보', 'available': False, 'selected_ids': [],

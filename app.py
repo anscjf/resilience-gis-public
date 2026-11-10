@@ -93,7 +93,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="GIS 입지 분석",
-    version="3.7.0",
+    version="3.8.0",
     description="공개 공간자료를 이용한 전국 기후대응 거점 입지 분석 도구",
     lifespan=lifespan,
     docs_url="/api/docs",
@@ -146,6 +146,10 @@ class OptimizeRequest(BaseModel):
     transit_mode: Literal['rail', 'combined'] = 'rail'
     transit_walk_min: float = Field(5, ge=1, le=30)
     prefer_outside_station_500m: bool = False
+    older_demand_weight: float = Field(1, ge=0, le=1)
+    disability_demand_weight: float = Field(1, ge=0, le=1)
+    welfare_demand_weight: float = Field(1, ge=0, le=1)
+    priority_demand_multiplier: float = Field(2, ge=1, le=5)
 
     @model_validator(mode='after')
     def robust_uses_time(self):

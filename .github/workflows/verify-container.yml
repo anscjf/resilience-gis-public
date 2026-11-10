@@ -199,10 +199,13 @@ jobs:
           assert priority['weighted_origin_count'] == 14
           assert priority['multiplier'] == 2
           assert 0 <= price['coverage_metrics']['covered_priority_origin_count'] <= priority['weighted_origin_count']
-          station = optimize(area_id='area_01df0be2f4a3', hub_count=1, prefer_outside_station_500m=True)
+          station = optimize(area_id='area_01df0be2f4a3', hub_count=1, prefer_outside_station_500m=True,
+                             older_demand_weight=0.75, disability_demand_weight=0.25, priority_demand_multiplier=3.5)
           assert station['station_buffer_preference']['radius_m'] == 500
           assert station['station_buffer_preference']['selected_eligible_count'] == 1
           assert station['selected'][0]['station_buffer_500m']['status'] == 'outside'
+          assert station['demand_weight_basis']['social_weights']['effective'] == {'older': 0.75, 'disability': 0.25, 'welfare': 0}
+          assert station['demand_weight_basis']['priority']['multiplier'] == 3.5
           PY
           docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
           test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false
