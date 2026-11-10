@@ -353,7 +353,7 @@
     const checked = number(validation.combinations_checked), total = number(validation.combinations_total);
     const comparisons = checked === null ? measure.algorithm : measure.algorithm + ' · '
       + (total !== null && total !== checked ? format(checked) + ' / ' + format(total) : format(checked)) + '개 조합';
-    const mapScope = payload.mapScope === 'collection' ? '수집 범위' : payload.mapScope === 'district' ? '지역 전반' : '';
+    const mapScope = payload.mapScope === 'collection' ? '표본 범위' : payload.mapScope === 'district' ? '지역 전반' : '기본 지도';
     const source = sourceRecords(payload, result);
     const pointEvidence = result.selection_evidence || result.robust?.selection_evidence
       || comparison?.fixed_site_comparison?.selection_evidence;
@@ -368,8 +368,8 @@
       + specs([
         ['도달 기준', (measure.time ? '보행시간 ' : '보행망 거리 ') + measure.threshold],
         ['이용 조건', condition + ' · ' + (mobilityNames[settings.mobility] || '일반 보행')],
-        ['수집 범위', number(payload.collection?.radius_m) !== null
-          ? '중심점 기준 ' + format(payload.collection.radius_m, 0, 'm') : '저장된 연구 범위'],
+        ['표본 범위', payload.sampling ? payload.sampling.detail
+          : number(payload.collection?.radius_m) !== null ? '반경 ' + format(payload.collection.radius_m, 0, 'm') : '저장된 연구 범위'],
         ['계산 방식', comparisons],
         ['교통시설', settings.transit_mode === 'combined' ? '철도역·버스정류소' : '철도역'],
         ['평균 도달', number(coverage.mean_covered_time_min) !== null

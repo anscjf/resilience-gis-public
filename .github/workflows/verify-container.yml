@@ -148,6 +148,11 @@ jobs:
               with urllib.request.urlopen(base + '/api/areas/' + area_id, timeout=180) as response:
                   bundle = json.load(response)
               assert isinstance(bundle, dict) and bundle, area_id
+              layers = bundle['bootstrap']['layers']
+              if area_id == 'dongjak':
+                  assert layers['sampling_extent']['features'][0]['properties']['district_count'] == 5
+              else:
+                  assert layers['analysis_boundary']['features'][0]['properties']['radius_m'] > 0
               request = urllib.request.Request(
                   base + '/api/optimize',
                   data=json.dumps({'area_id': area_id, 'hub_count': 2,

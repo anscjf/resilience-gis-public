@@ -13,6 +13,9 @@ class GISEngine:
         from gis_layers import enrich_analysis_layers
         enrich_analysis_layers(self._bootstrap)
         self._context=json.loads((self.data_dir/"candidate_context.json").read_text(encoding="utf8"))
+        sampling_file = self.data_dir / "dongjak_sampling_extent.geojson"
+        if sampling_file.is_file():
+            self._bootstrap["layers"]["sampling_extent"] = json.loads(sampling_file.read_text(encoding="utf8"))
         with open(self.data_dir/"graphs.pkl","rb") as graph_file:
             graphs=pickle.load(graph_file)
         self.walk=graphs["walk"];self.drive=graphs["drive"]

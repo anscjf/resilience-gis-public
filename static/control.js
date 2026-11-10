@@ -72,17 +72,24 @@ function analysisStyle(f){
 function activeOverview(){return S.analysisMode&&S.mapScope!=='collection'?S.overview:null;}
 function regionalShape(){return S.analysisMode&&(S.areaId==='dongjak'||activeOverview()?.scope==='district');}
 function scopeCaption(){
- if(!S.analysisMode)return '';
- if(regionalShape())return (activeOverview()?.name||'동작구')+' · 지역 전반 분석';
- if(S.mapScope==='collection')return '박스형';
- if(S.overviewLoading)return '지역 전반 분석 불러오는 중';
- return S.overviewUnavailable||activeOverview()?'행정경계 미확보 · 박스형':'';
+ if(!S.analysisMode)return '기본 지도';
+ if(regionalShape())return (activeOverview()?.name||'동작구')+' · 지역 전반 보기';
+ if(S.mapScope==='collection')return '표본 범위 보기';
+ if(S.overviewLoading)return '지역 전반 보기 불러오는 중';
+ return S.overviewUnavailable||activeOverview()?'행정경계 미확보 · 표본 범위 보기':'';
 }
-function localAnalysisCaption(){
- const radius=num(S.data?.radius_m);
- return regionalShape()&&radius>0?'입지·경로 계산 반경 '+fmt(radius)+'m':'';
+const SAMPLING_COLOR='#07515d';
+function samplingExtent(){
+ const layers=S.data?.layers;
+ return layers?.sampling_extent||layers?.analysis_boundary||fc();
 }
-function focusCircle(){return S.analysisMode&&S.mapScope==='collection'&&features(S.data?.layers?.analysis_boundary).length>0;}
+function samplingDescription(){
+ const properties=features(samplingExtent())[0]?.properties;
+ if(!properties)return null;
+ const radius=num(properties.radius_m);
+ return radius>0?{title:'후보·출발 표본 범위',detail:'반경 '+fmt(radius)+'m'}
+  :{title:'표본 선정 행정동',detail:fmt(properties.district_count)+'개 동'};
+}
 function mapGeometry(){
  const overview=activeOverview(),g={...S.data?.layers,...overview?.layers};
  if(overview)for(const key of ['map_social','map_prices','map_bivariate'])g[key]=overview.layers[key];
@@ -91,8 +98,10 @@ function mapGeometry(){
 function analysisBounds(){
  const bounds=activeOverview()?.bounds||S.data?.collection_bounds||S.data?.project?.bounds||S.data?.bounds;
  if(S.areaId==='dongjak'||!bounds)return S.layers.boundary?.getBounds();
+ const sampling=S.layers.analysisBoundary?.getBounds();
+ if(S.analysisMode&&S.mapScope==='collection'&&sampling?.isValid())return sampling;
  const view=L.latLngBounds(bounds);
- if(activeOverview())S.candidates.filter(c=>S.selected.includes(idOf(c))).map(xy).filter(Boolean).forEach(([lon,lat])=>view.extend([lat,lon]));
+ if(sampling?.isValid())view.extend(sampling);
  return view;
 }
 
@@ -191,9 +200,12 @@ function drawData(){Object.values(S.layers).forEach(layer=>layer?.remove?.());S.
   gh.boundary=L.geoJSON(g.district||fc(),{pane:'boundary',interactive:false,style:{color:'#24242b',weight:4.2,dashArray:S.availability.administrative_boundary?null:'5 4',fill:false,opacity:1}});
   const whiteDongs=S.areaId==='dongjak'||!!activeOverview();
   gh.adminBoundaries=L.geoJSON(g.dongs||fc(),{pane:'boundary',interactive:false,style:{color:whiteDongs?'#ffffff':'#758996',weight:whiteDongs?2.5:1.4,fill:false,opacity:1}});
-  gh.collectionExtent=L.geoJSON(g.collection_extent||fc(),{pane:'boundary',interactive:false,style:{color:'#546d7b',weight:activeOverview()?1.25:1.7,dashArray:'6 4',fill:false,opacity:activeOverview() ? .62 : .9}});
-  gh.analysisBoundary=L.geoJSON(g.analysis_boundary||fc(),{pane:'boundary',interactive:false,smoothFactor:.25,style:{color:'#405965',weight:1.8,fill:false}});
-  gh.collectionBase=L.geoJSON(g.collection_extent||fc(),{pane:'analysis-background',interactive:false,style:{stroke:false,fillColor:'#f1f4f5',fillOpacity:1}});
+  const sampling=samplingExtent(),samplingStyle={pane:'sampling',interactive:false,smoothFactor:.15};
+  gh.analysisBoundary=L.featureGroup([
+   L.geoJSON(sampling,{...samplingStyle,style:{color:'white',weight:6,fill:false}}),
+   L.geoJSON(sampling,{...samplingStyle,style:{color:SAMPLING_COLOR,weight:3.1,fill:false}}),
+  ]);
+  gh.collectionBase=L.geoJSON(sampling,{pane:'analysis-background',interactive:false,style:{stroke:false,fillColor:'#f1f4f5',fillOpacity:1}});
   gh.overviewBase=L.geoJSON(g.district||fc(),{pane:'analysis-background',interactive:false,style:{stroke:false,fillColor:'#edf0f0',fillOpacity:1}});
   gh.terrainMissing=L.geoJSON(g.terrain_missing||fc(),{pane:'terrain',interactive:false,style:{color:'#a27653',weight:.8,dashArray:'3 3',fill:false,opacity:.75}});
   gh.terrain=L.geoJSON(g.terrain||fc(),{pane:'terrain',interactive:false,style:terrainStyle});
@@ -365,8 +377,7 @@ function applyLayers(){
  toggleLayer('terrainMissing',terrain);
  toggleLayer('adminBoundaries',boundary);
  toggleLayer('boundary',boundary);
- toggleLayer('collectionExtent',boundary&&!regionalShape());
- toggleLayer('analysisBoundary',boundary&&focusCircle());
+ toggleLayer('analysisBoundary',features(samplingExtent()).length>0);
  toggleLayer('stationLabels',!S.analysisMode&&$('layer-stations').checked);
  toggleLayer('facilityLabels',!S.analysisMode&&$('layer-landmarks').checked);
  toggleLayer('areaLabels',S.analysisMode&&boundary);
@@ -470,11 +481,15 @@ function terrainCoverageMarkup(){
 }
 function renderLegend(){
  const legend=$('map-legend');
- const caption=scopeCaption(),calculation=localAnalysisCaption();
+ const caption=scopeCaption(),sampling=samplingDescription();
  const scope=caption?`<div class="map-scope-caption">${esc(caption)}</div>`:'';
- const collection=$('layer-boundary').checked&&focusCircle()?'<div class="legend-support"><i class="analysis-circle-line"></i><span>분석 반경 · 원 밖 경사</span></div>':'';
- const context=[calculation,stationBufferSelectionCaption()].filter(Boolean).map(text=>`<div class="legend-coverage-note">${esc(text)}</div>`).join('');
- legend.innerHTML=S.data?scope+legendMarkup()+collection+terrainCoverageMarkup()+context+siteAddressMarkup()+regionalLegendMarkup()+supportLegendMarkup():'';
+ const samplingKey=sampling?`<button type="button" class="sampling-key" data-fit-sampling title="표본 범위에 맞춰 지도 확대">
+  <i aria-hidden="true"></i><span>${esc(sampling.title)}<small>${esc(sampling.detail)}</small></span>
+  <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M8 3H3v5m9-5h5v5M3 12v5h5m9-5v5h-5"/></svg>
+ </button>`:'';
+ const station=stationBufferSelectionCaption();
+ const context=station?`<div class="legend-coverage-note">${esc(station)}</div>`:'';
+ legend.innerHTML=S.data?scope+samplingKey+legendMarkup()+terrainCoverageMarkup()+context+siteAddressMarkup()+regionalLegendMarkup()+supportLegendMarkup():'';
  legend.hidden=!S.data;
 }
 
@@ -539,9 +554,7 @@ function regionalLegendMarkup(){
  }).join('');
  const stats=overview&&!$('layer-social').checked&&!$('layer-prices').checked?'':regions.length>1?`<div class="regional-legend"><strong>시군구 통계 ${fmt(regions.length)}곳</strong><span>자료 탭 · 후보 상세</span></div>`
   :values?`<div class="regional-legend"><strong>${esc(region.region_name.split(' ').at(-1))} · 시군구</strong>${values}</div>`:'';
- const extent=!overview&&!focusCircle()&&features(S.data?.layers?.collection_extent).length&&$('layer-boundary').checked
-  ? '<div class="legend-support"><i class="collection-line"></i><span>수집 범위</span></div>':'';
- return stats+extent;
+ return stats;
 }
 
 function supportYear(key){const meta=S.support?.metadata?.[key]||S.support?.metadata?.layers?.[key]||{},availability=S.support?.availability?.[key]||{},sourceId={bus_stops:'OA-15067',heat_shelters:'OA-21065',cold_shelters:'OA-21066',terrain_aspect:'terrain_tiles'}[key],source=(S.support?.sources||S.support?.metadata?.sources||[]).find(s=>s.id===sourceId)||{};return get(meta,'reference_date','reference_year','year')||get(availability,'reference_date','year')||get(source,'reference_date','reference_year','year')||(source.reference_years?.length?source.reference_years.join(', '):'—');}
@@ -685,7 +698,7 @@ function openAnalysisReport(){
   title:'거점 입지 분석',areaName:S.dataName,areaId:S.areaId,settings:S.resultRequest,result:S.result,
   candidates:S.candidates,collection:S.resultCollection,availability:S.availability,
   sources:S.data.sources,supportMetadata:S.support?.metadata,mapCondition:S.resultRequest.condition,
-  mapScope:S.analysisMode?S.mapScope:null,
+  mapScope:S.analysisMode?S.mapScope:null,sampling:samplingDescription(),
  };
  const mapSnapshot=mapSVG();
  const snapshot=S.result;
@@ -781,7 +794,7 @@ function mapSVG(){
   const radius=selected=>Math.max(5,Math.min(selected?14:9,siteMarkerDiameter(selected,zoom)/2));
   const occupied=[];
   const clipShape=projectedStudy.length?paths(footprint,'clip-rule="evenodd"'):`<rect x="${ox}" y="${oy}" width="${spanX}" height="${spanY}"/>`;
-  let svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" data-map-view="${regional?'regional':'box'}"><rect width="${w}" height="${h}" fill="white"/><defs><clipPath id="map-frame"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="canvas-map"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="study-shape">${clipShape}</clipPath></defs><g clip-path="url(#map-frame)"><g clip-path="url(#study-shape)" fill-rule="evenodd">`;
+  let svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" data-map-view="${!S.analysisMode?'basemap':regional?'regional':'sampling'}"><rect width="${w}" height="${h}" fill="white"/><defs><clipPath id="map-frame"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="canvas-map"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="study-shape">${clipShape}</clipPath></defs><g clip-path="url(#map-frame)"><g clip-path="url(#study-shape)" fill-rule="evenodd">`;
   if(overview||!social&&!price)svg+=paths(features(g.district).length?g.district:g.dongs,'fill="#edf0f0" stroke="none"');
   if(both)svg+=paths(S.thematicGeometry,f=>{
     const style=analysisStyle(f);
@@ -822,8 +835,8 @@ function mapSVG(){
   }
   if((overview||!national)&&visible('boundary'))svg+=paths(g.district,'fill="none" stroke="#24242b" stroke-width="4.8" stroke-linejoin="round"');
   svg+='</g><g clip-path="url(#canvas-map)">';
-  if(national&&!regional&&visible("boundary"))svg+=paths(g.collection_extent,'data-map-layer="collection-frame" fill="none" stroke="#55768d" stroke-width="1.6" stroke-dasharray="6 4"');
-  if(focusCircle()&&visible('boundary'))svg+=paths(g.analysis_boundary,'data-map-layer="analysis-radius" fill="none" stroke="#405965" stroke-width="2"');
+  svg+=paths(samplingExtent(),'fill="none" stroke="white" stroke-width="7" stroke-linejoin="round"');
+  svg+=paths(samplingExtent(),`data-map-layer="sampling-extent" fill="none" stroke="${SAMPLING_COLOR}" stroke-width="3.8" stroke-linejoin="round"`);
   const markers=[];
   S.candidates.forEach((candidate,i)=>{
     const id=idOf(candidate),index=S.selected.indexOf(id),selected=index>=0;
@@ -854,12 +867,16 @@ function mapSVG(){
   });
   svg+="</g>";
   const extraLegend=[['bus_stops','#78639c','버스정류소'],['heat_shelters','#ce7637','무더위쉼터'],['cold_shelters','#468da5','한파쉼터'],['terrain_aspect','#876aa7','북향·급경사 지형']].filter(([key])=>visible(key));if(S.result?.travel_mode==='time'&&visible('origins'))extraLegend.push(['origins','#528375','기준 내 표본'],['origins','#bc7351','기준시간 초과'],['origins','#a1a7ac','경로 미확보']);if(S.result?.travel_mode==='time'&&visible('restricted_edges'))extraLegend.push(['restricted_edges','#9a5379','설정 기준으로 제외한 도로']);if(extraLegend.length){const ly0=mapH-28-extraLegend.length*21;svg+=`<rect x="20" y="${ly0-14}" width="235" height="${extraLegend.length*21+16}" fill="white" fill-opacity=".94"/>`;extraLegend.forEach(([key,color,label],i)=>{const y=ly0+i*21;svg+=(key==='restricted_edges'?`<path d="M30 ${y}h16" stroke="${color}" stroke-width="2" stroke-dasharray="4 3"/>`:`<circle cx="38" cy="${y}" r="4" fill="${color}"/>`)+text(54,y+4,label,12,400,'start','#526777');});}
-  const lx=1305,cell=57;let ly=145;
+  const lx=1305,cell=57,sampling=samplingDescription();let ly=sampling?180:145;
   if(scopeCaption())svg+=text(lx,25,scopeCaption(),14,700,'start','#324957');
   if(S.result?.robust){
     const p=S.resultRequest||{},r=S.result.robust;
     svg+=text(lx,48,(r.verified?"강건 고정":"강건 탐색")+" · "+(CONDITION_NAMES[p.condition]||"평상시")+" "+fmt(p.threshold_min??r.threshold_min??10)+"분",17,700);
     svg+=text(lx,75,worstCoverageLabel(r.demand_mode)+' '+fmt(r.worst_weighted_coverage_pct,2)+'%',14);
+  }
+  if(sampling){
+    svg+=`<path d="M${lx} 99h25" stroke="${SAMPLING_COLOR}" stroke-width="3.8"/>`;
+    svg+=text(lx+34,104,sampling.title,14,700,'start',SAMPLING_COLOR)+text(lx+34,121,sampling.detail,12);
   }
   if(both){
     svg+=text(lx+cell*1.5,ly-38,'↑ 세로 · '+labels.social+' 상대지표',14,700,'middle','#25232d');
@@ -912,14 +929,6 @@ function mapSVG(){
     ly+=15;
   }
   if(visible('buffers')&&stationBufferPoints(g).length){svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#4b5c62" stroke-width="2" stroke-dasharray="8 5"/>`+text(lx+65,ly+5,'역 '+$('buffer-radius').value+'m',14);ly+=48;}
-  if(localAnalysisCaption()){
-    svg+=text(lx,ly,localAnalysisCaption(),13);
-    ly+=34;
-  }
-  if(focusCircle()&&visible('boundary')){
-    svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#405965" stroke-width="2"/>`+text(lx+65,ly+5,'분석 반경 · 원 밖 경사',14);
-    ly+=38;
-  }
   if(sites.length){
     svg+=`<circle cx="${lx+15}" cy="${ly}" r="10" fill="#ffbc30" stroke="#29252d" stroke-width="2"/>`;
     svg+=text(lx+15,ly+4,sites[0].label,11,700,"middle","#26232d")+text(lx+38,ly+5,"선정",14);
@@ -1072,8 +1081,7 @@ function setResultTab(tab){
  if(tab==='evidence')renderEvidence();
  else window.SiteEvidence?.clearPreview();
 }
-function fitAnalysis(){
- const bounds=analysisBounds();
+function fitAnalysis(bounds=analysisBounds()){
  if(!bounds?.isValid())return;
  const legend=$('map-legend'),mapWidth=S.map.getSize().x;
  const reserve=legend.hidden?20:Math.min(legend.offsetWidth+(innerWidth>850?32:14),Math.round(mapWidth*.42));
@@ -1157,7 +1165,7 @@ function init(){
  if(matchMedia('(max-width:850px)').matches){document.body.classList.add('panel-collapsed');$('panel-toggle').setAttribute('aria-expanded','false');}
  S.map=L.map('map',{zoomControl:false,attributionControl:true,preferCanvas:true,zoomAnimation:false,markerZoomAnimation:false,fadeAnimation:false,minZoom:5,maxZoom:19,zoomSnap:.1,zoomDelta:.5}).fitBounds([[33.1,124.5],[38.8,131.0]],{animate:false,padding:[40,40]});
  S.tiles=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>'}).addTo(S.map);S.map.attributionControl.setPrefix(false);L.control.zoom({position:'bottomright'}).addTo(S.map);L.control.scale({position:'bottomleft',imperial:false,maxWidth:90}).addTo(S.map);
- const panes={'analysis-background':260,themes:270,terrain:280,buffers:300,buildings:330,roads:350,boundary:370,connections:390,facilities:450,labels:500,candidates:600};Object.entries(panes).forEach(([name,z])=>{S.map.createPane(name);S.map.getPane(name).style.zIndex=String(z);});S.map.getPane('labels').style.pointerEvents='none';
+ const panes={'analysis-background':260,themes:270,terrain:280,buffers:300,buildings:330,roads:350,boundary:370,sampling:380,connections:390,facilities:450,labels:500,candidates:600};Object.entries(panes).forEach(([name,z])=>{S.map.createPane(name);S.map.getPane(name).style.zIndex=String(z);});S.map.getPane('labels').style.pointerEvents='none';
  S.map.on('click',e=>{if(S.pickMode){setPickMode(false);chooseCenter(e.latlng.lat,e.latlng.lng,e.latlng.lat.toFixed(5)+', '+e.latlng.lng.toFixed(5),false);}});
  S.map.on('mousemove',e=>$('coordinates').textContent=e.latlng.lng.toFixed(5)+', '+e.latlng.lat.toFixed(5));S.map.on('zoomend',()=>{if(S.data){applyLayers();drawLabels();drawCandidateMarkers();}});
  on('search-form','submit',e=>{e.preventDefault();searchRegions();});on('saved-area','change',()=>{const area=$('saved-area').value;if(area!=='custom')loadCached(area);});on('pick-center','click',()=>setPickMode(!S.pickMode));on('area-radius','change',()=>{drawAreaCircle();refreshState();});on('analyze-button','click',analyze);
@@ -1171,6 +1179,7 @@ function init(){
  on('report-case','click',loadReportCase);
  on('fixed-comparison-tables','click',event=>{if(event.target.closest('#fixed-comparison-csv'))saveFixedComparison();});
  on('map-legend','click',event=>{
+  if(event.target.closest('[data-fit-sampling]'))fitAnalysis(S.layers.analysisBoundary?.getBounds());
   const site=event.target.closest('[data-site-focus]');
   if(site)focusCandidate(site.dataset.siteFocus,true);
  });
@@ -1200,7 +1209,7 @@ function adoptData(loaded,target,{cached=false}={}){
  Object.assign(S,{overview:null,overviewLoading:false,overviewRequest:null,overviewUnavailable:false,mapScope:'district',verification:null,verificationError:''});
  window.SiteEvidence?.clearPreview();
  const data=loaded.bootstrap||loaded.data?.bootstrap||loaded.data||loaded;S.areaId=loaded.area_id||data.area_id;S.data=data;S.cache=cached;S.dataName=data.area_name||data.region_name||target?.region_name||loaded.region?.name||S.areaId;S.collectionRequest=clone({...target,area_id:S.areaId});S.availability=normalizeAvailability(loaded.availability||data.availability||{},data);S.candidates=(data.candidates||data.hubs||[]).map(c=>({...c}));S.result=null;S.resultRequest=null;S.resultCollection=null;S.selected=[];S.focus=null;S.criterionAvailability={};S.support=null;S.supportStatus='idle';S.comparison=null;S.comparisonRequest=null;S.comparisonCollection=null;S.initialView=false;S.viewLayers={};S.map.closePopup();configureHubCount();
- $('area-label').textContent=S.areaId==='dongjak'?'동작구':S.dataName;$('region-extent').textContent=S.areaId==='dongjak'&&target.radius_m===null?'동작구 경계':'반경 '+fmt(target.radius_m)+' m';CRITERIA.forEach(k=>$('effective-'+k).textContent='—');drawData();configureCriteria();renderAvailability();renderCandidates();renderComparison();void loadSupport(S.areaId,S.epoch,S.controller?.signal);
+ $('area-label').textContent=S.areaId==='dongjak'?'동작구':S.dataName;$('region-extent').textContent=samplingDescription()?.detail||'표본 범위 미확보';CRITERIA.forEach(k=>$('effective-'+k).textContent='—');drawData();configureCriteria();renderAvailability();renderCandidates();renderComparison();void loadSupport(S.areaId,S.epoch,S.controller?.signal);
 }
 async function analyze(){
  if(S.busy)return;if(!S.center){message('중심점 없음');return;}const target=clone(collectionTarget()),conditions=captureConditions(),reuse=canReuseCollection(target),{epoch,signal}=beginRequest();
