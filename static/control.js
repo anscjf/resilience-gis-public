@@ -53,10 +53,20 @@ function normalizeAvailability(raw,data){const g=data.layers||{};const known={ro
 
 function socialClasses(){const all=features(S.data?.layers?.dongs),provided=new Map();all.forEach(f=>{const id=String(f.properties?.adm_cd||f.properties?.name||'');if(num(f.properties?.social_class)!==null)provided.set(id,Number(f.properties.social_class));});if(provided.size||S.areaId!=='dongjak')return provided;const keys=['elderly_pct','disability_pct','welfare_pct'];const indices=all.map(f=>{const values=keys.map(k=>{const value=num(f.properties?.[k]);if(value===null)return null;const observed=all.map(a=>num(a.properties?.[k])).filter(v=>v!==null),lower=observed.filter(v=>v<value).length,equal=observed.filter(v=>v===value).length;return (lower+(equal+1)/2)/observed.length;}).filter(v=>v!==null);return {id:String(f.properties?.adm_cd||f.properties?.name||''),value:values.length?values.reduce((a,b)=>a+b,0)/values.length:null};}).filter(x=>x.value!==null);const sorted=indices.map(x=>x.value).sort((a,b)=>a-b),quantile=q=>{const i=(sorted.length-1)*q,l=Math.floor(i);return sorted[l]+(sorted[Math.ceil(i)]-sorted[l])*(i-l);};if(!sorted.length)return provided;const cut1=quantile(1/3),cut2=quantile(2/3);indices.forEach(x=>provided.set(x.id,x.value<=cut1?0:x.value<=cut2?1:2));return provided;}
 
-function analysisStyle(f){const p=f.properties||{},social=num(p.social_class),price=num(p.price_class);return {stroke:false,fillColor:social!==null&&price!==null?BIVARIATE[Math.max(0,Math.min(2,social))][Math.max(0,Math.min(2,price))]:'#ededed',fillOpacity:1};}
+function analysisStyle(f){
+ const p=f.properties||{},social=num(p.social_class),price=num(p.price_class);
+ if(social!==null&&price!==null)return {stroke:false,fillColor:BIVARIATE[Math.max(0,Math.min(2,social))][Math.max(0,Math.min(2,price))],fillOpacity:1};
+ return S.mapThematic?{stroke:true,color:'#a39e99',dashArray:'3 3',weight:.8,fillColor:'#f6f6f6',fillOpacity:1}
+  :{stroke:false,fillColor:'#ededed',fillOpacity:1};
+}
 
 function activeOverview(){return S.analysisMode&&S.mapScope!=='collection'?S.overview:null;}
-function mapGeometry(){return {...S.data?.layers,...activeOverview()?.layers};}
+function focusCircle(){return S.analysisMode&&S.mapScope==='collection'&&features(S.data?.layers?.analysis_boundary).length>0;}
+function mapGeometry(){
+ const overview=activeOverview(),g={...S.data?.layers,...overview?.layers};
+ if(overview)for(const key of ['map_social','map_prices','map_bivariate'])g[key]=overview.layers[key];
+ return g;
+}
 function analysisBounds(){
  const bounds=activeOverview()?.bounds||S.data?.collection_bounds||S.data?.project?.bounds||S.data?.bounds;
  if(S.areaId==='dongjak'||!bounds)return S.layers.boundary?.getBounds();
@@ -81,12 +91,62 @@ function countySocialClasses(layers){
   return p?.county_code&&category!==null?[[p.county_code,category]]:[];
  }));
 }
-function socialLayerAvailable(){return S.availability.social||!!S.countyClasses?.size;}
+function socialLayerAvailable(){return features(S.socialGeometry).length>0;}
+function priceLayerAvailable(){return features(S.priceGeometry).some(f=>num(f.properties?.price_per_m2_manwon)!==null);}
 function socialClass(feature,localClasses){
  const p=feature.properties||{};
+ const observed=num(p.social_class);
+ if(observed!==null)return observed;
  return S.availability.social?localClasses.get(String(p.adm_cd||p.name||'')):S.countyClasses.get(p.county_code);
 }
 function socialFill(category){return category===undefined?'#ededed':['#e4dced','#b69bd0','#7b5b9d'][category];}
+function priceFill(feature){
+ const p=feature.properties||{},value=num(p.price_per_m2_manwon),count=num(p.price_n_transactions);
+ if(value===null||(count!==null&&count<30))return '#ededed';
+ const index=num(p.price_class)??(value<1400?0:value<1800?1:2);
+ return ['#d5edee','#87c8c9','#3d9699'][index]||'#ededed';
+}
+function thematicLabels(){
+ const units=(values,detail,label)=>values?.includes(detail)?label+(values.includes('county')?'·시군구':''):'시군구';
+ const meta=S.mapThematic;
+ if(meta){
+  const ageOnly=meta.social_units?.includes('administrative_dong_age');
+  const bothObserved=meta.social_units?.includes('administrative_dong');
+  const social=units(meta.social_units,bothObserved?'administrative_dong':'administrative_dong_age','행정동');
+  const price=units(meta.price_units,'legal_dong','법정동');
+  return {social:social+(ageOnly&&!bothObserved?' 고령':' 고령·장애'),price:price+' 아파트 가격',
+   reference:meta.social_scope==='within_county'&&social!=='시군구'?'시군구 내 비교'+(ageOnly&&bothObserved?' · 일부 고령만':''):''};
+ }
+ const g=mapGeometry();
+ return {social:S.countyClasses?.size?'시군구 고령·장애':features(g.dongs).some(f=>num(f.properties?.welfare_pct)!==null)?'고령·장애·수급':'고령·장애',
+  price:features(g.prices).some(f=>f.properties?.context_only)?'시군구 아파트 가격':'가격',reference:''};
+}
+function priceLegendRanges(){
+ const breaks=Object.values(S.mapThematic?.price_breaks_by_county||{});
+ if(S.mapThematic?.price_scope==='mixed')return ['법정동 · 시군구별 가격 구간','일부 지역 · 공통 가격 구간'];
+ if(S.mapThematic?.price_scope==='within_county'){
+  if(breaks.length===1){
+   const [lower,upper]=breaks[0].map(value=>fmt(value,1));
+   return ['하위 ≤ '+lower,'중위 '+lower+' 초과 ~ '+upper,'상위 > '+upper];
+  }
+  return ['시군구별 하위·중위·상위','등급 기준은 지역별로 다름'];
+ }
+ return ['낮음 <1,400','중간 1,400~<1,800','높음 ≥1,800'];
+}
+function thematicVisibility(){
+ const social=$('layer-social').checked&&socialLayerAvailable(),price=$('layer-prices').checked&&priceLayerAvailable();
+ const both=social&&price&&features(S.thematicGeometry).some(f=>!S.mapThematic||
+  (num(f.properties?.social_class)!==null&&num(f.properties?.price_class)!==null));
+ return {social,price:price&&(both||!social),both,missingOverlap:social&&price&&!both};
+}
+function thematicTooltip(feature,layer){
+ const p=feature.properties||{},older=num(p.elderly_pct),disabled=num(p.disability_pct),price=num(p.price_per_m2_manwon);
+ const items=[];
+ if(older!==null)items.push([p.adm_name||'시군구','고령 '+fmt(older,1)+'%'+(disabled===null?'':' · 등록장애 '+fmt(disabled,1)+'%')]);
+ if(num(p.county_disability_pct)!==null)items.push(['시군구 참고','등록장애 '+fmt(p.county_disability_pct,1)+'%']);
+ if(price!==null)items.push([p.legal_name||'시군구','아파트 '+fmt(price)+'만원/㎡'+(num(p.price_n_transactions)===null?'':' · '+fmt(p.price_n_transactions)+'건')]);
+ if(items.length)layer.bindTooltip(items.map(([name,value])=>'<b>'+esc(name)+'</b><br>'+esc(value)).join('<br>'),{sticky:true});
+}
 
 function drawData(){Object.values(S.layers).forEach(layer=>layer?.remove?.());S.layers={};const g=mapGeometry();const gh=S.layers;
   gh.roads=L.geoJSON(g.roads||fc(),{pane:'roads',interactive:false,style:f=>({color:COLORS.road,weight:['primary','secondary','trunk'].includes(f.properties?.highway)?2.3:1.1,opacity:.8,dashArray:f.properties?.stairs?'2 3':null})});
@@ -95,27 +155,35 @@ function drawData(){Object.values(S.layers).forEach(layer=>layer?.remove?.());S.
   const whiteDongs=S.areaId==='dongjak'||!!activeOverview();
   gh.adminBoundaries=L.geoJSON(g.dongs||fc(),{pane:'boundary',interactive:false,style:{color:whiteDongs?'#ffffff':'#758996',weight:whiteDongs?2.5:1.4,fill:false,opacity:1}});
   gh.collectionExtent=L.geoJSON(g.collection_extent||fc(),{pane:'boundary',interactive:false,style:{color:'#546d7b',weight:activeOverview()?1.25:1.7,dashArray:'6 4',fill:false,opacity:activeOverview() ? .62 : .9}});
+  gh.analysisBoundary=L.geoJSON(g.analysis_boundary||fc(),{pane:'boundary',interactive:false,smoothFactor:.25,style:{color:'#405965',weight:1.8,fill:false}});
   gh.collectionBase=L.geoJSON(g.collection_extent||fc(),{pane:'analysis-background',interactive:false,style:{stroke:false,fillColor:'#f1f4f5',fillOpacity:1}});
   gh.overviewBase=L.geoJSON(g.district||fc(),{pane:'analysis-background',interactive:false,style:{stroke:false,fillColor:'#edf0f0',fillOpacity:1}});
   gh.terrainMissing=L.geoJSON(g.terrain_missing||fc(),{pane:'terrain',interactive:false,style:{color:'#a27653',weight:.8,dashArray:'3 3',fill:false,opacity:.75}});
   gh.terrain=L.geoJSON(g.terrain||fc(),{pane:'terrain',interactive:false,style:terrainStyle});
   const classes=socialClasses();
   S.countyClasses=S.availability.social?new Map():countySocialClasses(S.data.layers);
-  S.socialGeometry=S.availability.social?g.dongs:fc(features(g.district).filter(f=>S.countyClasses.has(f.properties?.county_code)));
-  gh.social=L.geoJSON(S.socialGeometry||fc(),{pane:'themes',interactive:false,style:f=>({stroke:false,fillColor:socialFill(socialClass(f,classes)),fillOpacity:.9})});
-  gh.prices=L.geoJSON(g.prices||fc(),{pane:'themes',interactive:false,style:f=>{const p=num(f.properties?.price_per_m2_manwon),n=num(f.properties?.price_n_transactions);return {stroke:false,fillColor:p===null||n!==null&&n<30?'#ededed':p<1400?'#d5edee':p<1800?'#87c8c9':'#3d9699',fillOpacity:1};}});
+  S.mapThematic=(activeOverview()||S.data).map_thematic;
+  S.socialGeometry=g.map_social||(S.availability.social?g.dongs:fc(features(g.district).filter(f=>S.countyClasses.has(f.properties?.county_code))));
+  S.priceGeometry=g.map_prices||g.prices;
+  const mapTheme={pane:'themes',interactive:!!S.mapThematic,onEachFeature:thematicTooltip};
+  gh.social=L.geoJSON(S.socialGeometry||fc(),{...mapTheme,style:f=>({stroke:false,fillColor:socialFill(socialClass(f,classes)),fillOpacity:.9})});
+  gh.prices=L.geoJSON(S.priceGeometry||fc(),{...mapTheme,style:f=>({stroke:false,fillColor:priceFill(f),fillOpacity:1})});
   const countyAnalysis=features(g.prices).filter(f=>f.properties?.context_only).map(f=>{
    const p=f.properties,price=num(p.price_per_m2_manwon),n=num(p.price_n_transactions);
    return {...f,properties:{...p,social_class:S.countyClasses.get(p.county_code)??null,
     price_class:price===null||n===null||n<30?null:price<1400?0:price<1800?1:2}};
   });
-  S.thematicGeometry=S.availability.social?(g.analysis||g.bivariate||fc()):fc(countyAnalysis);
-  gh.analysis=L.geoJSON(S.thematicGeometry,{pane:'themes',interactive:false,style:analysisStyle});
+  S.thematicGeometry=g.map_bivariate||(S.availability.social?(g.analysis||g.bivariate||fc()):fc(countyAnalysis));
+  gh.analysis=L.geoJSON(S.thematicGeometry,{...mapTheme,style:analysisStyle});
   gh.stations=L.geoJSON(g.stations||fc(),{pane:'facilities',pointToLayer:(f,ll)=>L.circleMarker(ll,{pane:'facilities',radius:4,color:'white',weight:1,fillColor:COLORS.station,fillOpacity:1,bubblingMouseEvents:false}),onEachFeature:(f,l)=>l.bindTooltip(esc(f.properties?.name||'역'))});
   gh.landmarks=L.geoJSON(g.landmarks||fc(),{pane:'facilities',style:{color:'#99ad87',weight:.6,fillColor:'#dfe7d7',fillOpacity:.45},pointToLayer:(f,ll)=>L.circleMarker(ll,{pane:'facilities',radius:3,color:'white',weight:1,fillColor:COLORS.facility,fillOpacity:1,bubblingMouseEvents:false}),onEachFeature:(f,l)=>{if(f.properties?.name)l.bindTooltip(esc(f.properties.name));}});
   gh.stationLabels=L.layerGroup();gh.facilityLabels=L.layerGroup();gh.areaLabels=L.layerGroup();gh.candidates=L.layerGroup();gh.selected=L.layerGroup();gh.connections=L.layerGroup();drawSupportLayers();drawAnalysisLayers();drawCandidateMarkers();drawBuffers();drawLabels();
-  ['roads','buildings','stations','landmarks','terrain','prices'].forEach(key=>$(`count-${key}`).textContent=fmt(features(g[key]).length));$('count-social').textContent=socialLayerAvailable()?fmt(features(S.socialGeometry).length):'—';$('count-candidates').textContent=fmt(S.candidates.length);$('boundary-name').textContent=S.availability.administrative_boundary?'경계':'범위';$('social-layer-label').textContent=S.countyClasses.size?'고령·장애(시군구)':'고령·장애';
-  ['terrain','social','prices'].forEach(key=>{const available=key==='social'?socialLayerAvailable():key==='terrain'?features(g.terrain).length>0:!!S.availability[key],input=$(`layer-${key}`);input.disabled=!available;input.closest('label').classList.toggle('disabled',!available);if(!available)input.checked=false;});applyLayers();renderLegend();
+  ['roads','buildings','stations','landmarks','terrain'].forEach(key=>$(`count-${key}`).textContent=fmt(features(g[key]).length));$('count-candidates').textContent=fmt(S.candidates.length);$('boundary-name').textContent=S.availability.administrative_boundary?'경계':'범위';$('social-layer-label').textContent=thematicLabels().social;
+  setLayerAvailability('social',socialLayerAvailable(),features(S.socialGeometry).length);
+  setLayerAvailability('prices',priceLayerAvailable(),features(S.priceGeometry).length);
+  setLayerAvailability('terrain',features(g.terrain).length>0,features(g.terrain).length);
+  ['social','prices','terrain'].forEach(key=>{const input=$(`layer-${key}`);if(input.disabled)input.checked=false;});
+  applyLayers();renderLegend();
 }
 
 function northTerrainFeatures(){const threshold=num($('ice-slope-threshold').value)??10;return features(S.data?.layers?.terrain_aspect).filter(f=>{const p=f.properties||{},slope=num(get(p,'slope_deg','terrain_slope_deg')),aspect=num(get(p,'aspect_deg','terrain_aspect_deg'));return f.geometry?.type==='Point'&&slope!==null&&aspect!==null&&slope>=threshold&&aspect>=0&&aspect<=360&&Math.min(aspect,360-aspect)<=45;});}
@@ -210,7 +278,13 @@ function drawAdministrativeLabels(bounds){
  }
 }
 
-function drawBuffers(){S.layers.buffers?.remove();const group=L.layerGroup(),r=Number($('buffer-radius').value),actual=S.data?.layers?.station_buffers;if(r===500&&features(actual).length){L.geoJSON(actual,{pane:'buffers',interactive:false,style:{color:'#4b5c62',weight:1.6,dashArray:'7 5',opacity:.72,fill:false}}).addTo(group);}else features(S.data?.layers?.stations).forEach(f=>{const p=pointOfFeature(f);if(p)L.circle([p[1],p[0]],{pane:'buffers',radius:r,color:'#4b5c62',weight:1.6,dashArray:'7 5',opacity:.72,fill:false,interactive:false}).addTo(group);});S.layers.buffers=group;}
+function stationBufferPoints(g){return features(g.stations).filter(f=>f.geometry?.type==='Point').map(f=>f.geometry.coordinates);}
+function drawBuffers(){
+ S.layers.buffers?.remove();
+ const group=L.layerGroup(),radius=Number($('buffer-radius').value);
+ stationBufferPoints(mapGeometry()).forEach(([lon,lat])=>L.circle([lat,lon],{pane:'buffers',radius,color:'#4b5c62',weight:1.6,dashArray:'7 5',opacity:.72,fill:false,interactive:false}).addTo(group));
+ S.layers.buffers=group;
+}
 
 function drawLabels(){if(!S.data||!S.layers.stationLabels)return;S.layers.stationLabels.clearLayers();S.layers.facilityLabels.clearLayers();S.layers.areaLabels?.clearLayers();const zoom=S.map.getZoom(),bounds=S.map.getBounds().pad(.05);if(S.analysisMode){drawAdministrativeLabels(bounds);}else{if(zoom>=13)features(S.data.layers.stations).forEach(f=>{const p=pointOfFeature(f),name=f.properties?.name;if(!p||!name||!bounds.contains([p[1],p[0]]))return;L.marker([p[1],p[0]],{pane:'labels',interactive:false,icon:L.divIcon({className:'station-label',html:esc(String(name).replace(/\([^)]*\)/g,'')+(name.endsWith('역')?'':'역')),iconSize:[130,20],iconAnchor:[-8,10]})}).addTo(S.layers.stationLabels);});if(zoom>=15)features(S.data.layers.landmarklabels||S.data.layers.landmarks).filter(f=>(num(f.properties?.label_priority)??3)<=2).slice(0,45).forEach(f=>{const p=pointOfFeature(f),name=f.properties?.name;if(!p||!name||!bounds.contains([p[1],p[0]]))return;L.marker([p[1],p[0]],{pane:'labels',interactive:false,icon:L.divIcon({className:'facility-label',html:esc(name),iconSize:[150,20],iconAnchor:[75,10]})}).addTo(S.layers.facilityLabels);});}applyLayers();}
 
@@ -220,11 +294,11 @@ function showConnections(){return S.result?.travel_mode==='time'&&(!activeOvervi
 function applyLayers(){
  if(!S.map)return;
  $('layer-basemap').checked?S.tiles.addTo(S.map):S.tiles.remove();
- const combined=$('layer-social').checked&&$('layer-prices').checked&&features(S.thematicGeometry).length>0;
+ const theme=thematicVisibility();
  const overview=!!activeOverview(),boundary=$('layer-boundary').checked,terrain=$('layer-terrain').checked;
- toggleLayer('analysis',combined);
- toggleLayer('social',$('layer-social').checked&&!combined);
- toggleLayer('prices',$('layer-prices').checked&&!combined&&!$('layer-social').checked);
+ toggleLayer('analysis',theme.both);
+ toggleLayer('social',theme.social&&!theme.both);
+ toggleLayer('prices',theme.price&&!theme.both);
  ['roads','buildings','stations','landmarks','buffers','candidates'].forEach(k=>toggleLayer(k,$(`layer-${k}`).checked));
  SUPPORT_KEYS.forEach(k=>toggleLayer(k,$('layer-'+k).checked&&!$('layer-'+k).disabled));
  ['origins','restricted_edges'].forEach(k=>toggleLayer(k,S.result?.travel_mode==='time'&&$('layer-'+k).checked&&!$('layer-'+k).disabled));
@@ -234,7 +308,8 @@ function applyLayers(){
  toggleLayer('terrainMissing',terrain);
  toggleLayer('adminBoundaries',boundary);
  toggleLayer('boundary',boundary);
- toggleLayer('collectionExtent',boundary);
+ toggleLayer('collectionExtent',boundary&&!focusCircle());
+ toggleLayer('analysisBoundary',boundary&&focusCircle());
  toggleLayer('stationLabels',!S.analysisMode&&$('layer-stations').checked);
  toggleLayer('facilityLabels',!S.analysisMode&&$('layer-landmarks').checked);
  toggleLayer('areaLabels',S.analysisMode&&boundary);
@@ -287,28 +362,28 @@ function robustSummary(result,payload){
   CONDITION_NAMES[payload.condition]+' '+fmt(coverage.covered_sample_points)+' / '+fmt(coverage.total_sample_points);
 }
 function legendMarkup(){
- const social=$('layer-social').checked&&socialLayerAvailable();
- const price=$('layer-prices').checked&&S.availability.prices;
+ const {social,price,both,missingOverlap}=thematicVisibility();
  const g=mapGeometry();
- const both=social&&price&&features(S.thematicGeometry).length>0;
- const socialName=S.countyClasses?.size?'시군구 고령·장애':features(g.dongs).some(f=>num(f.properties?.welfare_pct)!==null)?'고령·장애·수급':'고령·장애';
+ const labels=thematicLabels();
  let html='';
  if(both){
   const colors=[2,1,0].flatMap(y=>[0,1,2].map(x=>'<i style="background:'+BIVARIATE[y][x]+'"></i>')).join('');
-  html='<div class="legend-bivariate"><strong>'+socialName+' 상대지표</strong><div class="matrix-body"><div class="matrix-y"><span>높음</span><span>중간</span><span>낮음</span></div><div class="matrix-grid">'+colors+'</div></div><div class="matrix-x"><span>낮음</span><span>중간</span><span>높음</span></div><b>주택가격</b></div>';
- }else if(social&&(socialClasses().size||S.countyClasses?.size)){
-  html='<div class="single-axis"><strong>'+socialName+' 상대지표</strong><div class="single-colors"><i style="background:#e4dced"></i><i style="background:#b69bd0"></i><i style="background:#7b5b9d"></i></div><div class="single-labels"><span>낮음</span><span>중간</span><span>높음</span></div></div>';
+  html='<div class="legend-bivariate"><strong>'+labels.social+' 상대지표</strong><div class="matrix-body"><div class="matrix-y"><span>높음</span><span>중간</span><span>낮음</span></div><div class="matrix-grid">'+colors+'</div></div><div class="matrix-x"><span>낮음</span><span>중간</span><span>높음</span></div><b>주택가격</b></div>';
+ }else if(social){
+  html='<div class="single-axis"><strong>'+labels.social+' 상대지표</strong><div class="single-colors"><i style="background:#e4dced"></i><i style="background:#b69bd0"></i><i style="background:#7b5b9d"></i></div><div class="single-labels"><span>낮음</span><span>중간</span><span>높음</span></div></div>';
  }
+ if(social&&labels.reference)html+='<div class="legend-coverage-note">'+labels.reference+'</div>';
+ if(missingOverlap)html+='<div class="legend-coverage-note">두 지표의 관측 구역이 겹치지 않음</div>';
  if(price){
-  const heading=features(g.prices).some(f=>f.properties?.context_only)?'시군구 아파트 가격':'가격';
-  html+='<div class="legend-prices"><strong>'+heading+' · 만원/㎡</strong><span>낮음 &lt;1,400</span><span>중간 1,400~1,800</span><span>높음 ≥1,800</span></div>';
+  html+='<div class="legend-prices"><strong>'+labels.price+' · 만원/㎡</strong>'+priceLegendRanges().map(range=>'<span>'+esc(range)+'</span>').join('')+'</div>';
+  if(S.mapThematic?.price_units?.includes('legal_dong'))html+='<div class="legend-support"><i class="missing-thematic"></i><span>동별 지표 미확보</span></div>';
  }
  if($('layer-terrain').checked&&features(g.terrain).length){
   const cells=SLOPE_LABELS.map((label,i)=>'<span><i style="background:'+terrainSwatch(i)+'"></i>'+label+'</span>').join('');
   html+='<div class="legend-terrain"><strong>지형 경사'+(gridSize()?' · '+fmt(gridSize())+'m 격자':' · °')+'</strong>'+cells+'</div>';
   if(features(g.terrain_missing).length)html+='<div class="legend-support"><i class="missing-grid"></i><span>DEM 부분·미확보</span></div>';
  }
- if($('layer-buffers').checked&&(features(g.station_buffers).length||features(g.stations).length))
+ if($('layer-buffers').checked&&stationBufferPoints(g).length)
   html+='<div class="legend-buffer"><i></i><span>역 '+$('buffer-radius').value+'m</span></div>';
  if(S.selected.length){
   html+=S.result?.robust?'<div class="legend-selection"><i>01</i><span>고정 거점</span></div>':'<div class="legend-selection"><i>1</i><span>선정</span></div>';
@@ -320,7 +395,10 @@ function supportLegendMarkup(){const items=[['bus_stops','bus','버스정류소'
 
 function terrainCoverageMarkup(){
  const overview=activeOverview(),coverage=overview?.terrain_coverage||S.data?.terrain_coverage;
- if(!coverage?.total_grid_cells||!$('layer-terrain').checked)return '';
+ if(overview&&coverage?.status==='unavailable')return '<div class="legend-coverage-note">경사 자료 미확보</div>';
+ if(!coverage||!$('layer-terrain').checked)return '';
+ if(coverage.total_grid_cells===null&&overview?.scope==='district')return '<div class="legend-coverage-note">행정구역 경사 '+fmt(coverage.coverage_pct,1)+'% 관측</div>';
+ if(!coverage.total_grid_cells)return '';
  const observed=fmt(coverage.observed_grid_cells),total=fmt(coverage.total_grid_cells);
  const partial=(coverage.partial_grid_cells||0)+(coverage.missing_grid_cells||0);
  return `<div class="legend-coverage-note">${overview?.scope==='district'?'행정구역':'수집 범위'} 경사 ${observed} / ${total} 격자${partial?' · 부분·결측 '+fmt(partial):''}</div>`;
@@ -330,7 +408,8 @@ function renderLegend(){
  const overview=activeOverview(),scope=overview?`<div class="map-scope-caption">${esc(overview.name)} · ${overview.scope==='district'?'행정구역 전체':'수집 범위'}</div>`:
   S.analysisMode&&S.mapScope==='district'&&S.overviewLoading?'<div class="map-scope-caption">행정구역 지형 불러오는 중</div>':
   S.analysisMode&&S.mapScope==='district'&&S.overviewUnavailable?'<div class="map-scope-caption">행정구역 지형 미확보 · 수집 범위</div>':'';
- const collection=overview&&$('layer-boundary').checked?'<div class="legend-support"><i class="collection-line"></i><span>도로망 수집 범위</span></div>':'';
+ const collection=$('layer-boundary').checked?(focusCircle()?'<div class="legend-support"><i class="analysis-circle-line"></i><span>분석 반경 · 원 밖 경사</span></div>':
+  overview?'<div class="legend-support"><i class="collection-line"></i><span>도로망 수집 범위</span></div>':''):'';
  legend.innerHTML=S.data?scope+legendMarkup()+collection+terrainCoverageMarkup()+siteAddressMarkup()+regionalLegendMarkup()+supportLegendMarkup():'';
  legend.hidden=!S.data;
 }
@@ -391,7 +470,7 @@ function regionalLegendMarkup(){
  }).join('');
  const stats=overview&&!$('layer-social').checked&&!$('layer-prices').checked?'':regions.length>1?`<div class="regional-legend"><strong>시군구 통계 ${fmt(regions.length)}곳</strong><span>자료 탭 · 후보 상세</span></div>`
   :values?`<div class="regional-legend"><strong>${esc(region.region_name.split(' ').at(-1))} · 시군구</strong>${values}</div>`:'';
- const extent=!overview&&features(S.data?.layers?.collection_extent).length&&$('layer-boundary').checked
+ const extent=!overview&&!focusCircle()&&features(S.data?.layers?.collection_extent).length&&$('layer-boundary').checked
   ? '<div class="legend-support"><i class="collection-line"></i><span>수집 범위</span></div>':'';
  return stats+extent;
 }
@@ -540,8 +619,7 @@ function mapSVG(){
   const points=(geo,color,r=4)=>features(geo).filter(f=>f.geometry?.type==='Point').map(f=>{const [x,y]=project(f.geometry.coordinates),fill=typeof color==='function'?color(f):color;return `<circle cx="${x}" cy="${y}" r="${r}" fill="${fill}" stroke="white" stroke-width="1"/>`;}).join('');
   const visible=key=>$('layer-'+key)?.checked&&!$('layer-'+key)?.disabled;
   const text=(x,y,value,size=15,weight=400,anchor='start',color='#625b6b')=>`<text x="${x}" y="${y}" text-anchor="${anchor}" font-family="Malgun Gothic,sans-serif" font-size="${size}" font-weight="${weight}" fill="${color}">${esc(value)}</text>`;
-  const social=visible("social")&&socialLayerAvailable(),price=visible("prices")&&S.availability.prices;
-  const both=social&&price&&features(S.thematicGeometry).length>0,classes=socialClasses();
+  const {social,price,both}=thematicVisibility(),labels=thematicLabels(),classes=socialClasses();
   const footprint=overview||!national?g.district:g.collection_extent;
   const studyPolygons=features(footprint).flatMap(({geometry})=>geometry?.type==="Polygon"?[geometry.coordinates]:geometry?.type==="MultiPolygon"?geometry.coordinates:[]);
   const projectedStudy=studyPolygons.map(polygon=>polygon.map(ring=>ring.map(project)));
@@ -560,10 +638,14 @@ function mapSVG(){
   const occupied=[];
   const clipShape=projectedStudy.length?paths(footprint,'clip-rule="evenodd"'):`<rect x="${ox}" y="${oy}" width="${spanX}" height="${spanY}"/>`;
   let svg=`<svg xmlns="http://www.w3.org/2000/svg" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><rect width="${w}" height="${h}" fill="white"/><defs><clipPath id="map-frame"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="canvas-map"><rect width="${mapW}" height="${mapH}"/></clipPath><clipPath id="study-shape">${clipShape}</clipPath></defs><g clip-path="url(#map-frame)"><g clip-path="url(#study-shape)" fill-rule="evenodd">`;
-  if(both)svg+=paths(S.thematicGeometry,f=>`fill="${analysisStyle(f).fillColor}" stroke="none"`);
-  else if(social)svg+=paths(S.socialGeometry,f=>{const c=socialClass(f,classes);return `fill="${c===undefined?'#ededed':['#e4dced','#b69bd0','#7b5b9d'][c]}" stroke="none"`;});
-  else if(price)svg+=paths(g.prices,f=>{const p=num(f.properties?.price_per_m2_manwon);return `fill="${p===null?'#ededed':p<1400?'#d5edee':p<1800?'#87c8c9':'#3d9699'}" stroke="none"`;});
-  else svg+=paths(features(g.dongs).length?g.dongs:g.district,'fill="#edf0f0" stroke="none"');
+  if(overview||!social&&!price)svg+=paths(features(g.district).length?g.district:g.dongs,'fill="#edf0f0" stroke="none"');
+  if(both)svg+=paths(S.thematicGeometry,f=>{
+    const style=analysisStyle(f);
+    const outline=style.stroke?`stroke="${style.color}" stroke-width="${style.weight}" stroke-dasharray="${style.dashArray}"`:'stroke="none"';
+    return `fill="${style.fillColor}" ${outline}`;
+  });
+  else if(social)svg+=paths(S.socialGeometry,f=>`fill="${socialFill(socialClass(f,classes))}" fill-opacity=".9" stroke="none"`);
+  else if(price)svg+=paths(S.priceGeometry,f=>`fill="${priceFill(f)}" stroke="none"`);
   if(visible('terrain'))svg+=paths(g.terrain,f=>{const s=terrainStyle(f);return `fill="${s.fillColor}" fill-opacity="${s.fillOpacity}" stroke="white" stroke-width="${s.weight}" stroke-opacity="${s.opacity}"`;});
   if(visible('buildings'))svg+=paths(g.buildings,'fill="#cbc8c0" fill-opacity=".65" stroke="#aaa79e" stroke-width=".5"');
   if(visible('roads'))svg+=paths(g.roads,'fill="none" stroke="#83919a" stroke-width="1.1" stroke-opacity=".8"');
@@ -578,7 +660,6 @@ function mapSVG(){
     if(showConnections())svg+=paths(S.result.connections,'fill="none" stroke="#bb512c" stroke-width="2.5" stroke-opacity=".85"');
     if(visible('origins'))svg+=points(S.result.analysis_layers?.origins,f=>f.properties?.covered===true?'#528375':num(get(f.properties,'travel_time_min','time_min'))===null?'#a1a7ac':'#bc7351',4);
   }
-  if($('layer-buffers').checked){const r=Number($('buffer-radius').value);if(r===500&&features(g.station_buffers).length)svg+=paths(g.station_buffers,'fill="none" stroke="#4b5c62" stroke-width="1.7" stroke-dasharray="8 5" stroke-opacity=".7"');else features(g.stations).forEach(f=>{const p=pointOfFeature(f);if(!p)return;const [x,y]=project(p),radius=r*scale/Math.cos(p[1]*Math.PI/180);svg+=`<circle cx="${x}" cy="${y}" r="${radius}" fill="none" stroke="#4b5c62" stroke-width="1.7" stroke-dasharray="8 5" stroke-opacity=".7"/>`;});}
   if(visible('terrain'))svg+=paths(g.terrain_missing,'fill="none" stroke="#a27653" stroke-width=".8" stroke-dasharray="3 3"');
   if(visible("boundary")){
     svg+=paths(g.dongs,national&&!overview?'fill="none" stroke="#758996" stroke-width="1.4"':'fill="none" stroke="white" stroke-width="2.8"');
@@ -586,9 +667,14 @@ function mapSVG(){
   }
   if(overview&&visible('boundary'))svg+=paths(g.collection_extent,'fill="none" stroke="#546d7b" stroke-width="1.6" stroke-opacity=".65" stroke-dasharray="6 4"');
   svg+='</g>';
+  if(visible('buffers'))stationBufferPoints(g).forEach(point=>{
+    const [x,y]=project(point),radius=Number($('buffer-radius').value)*scale/Math.cos(point[1]*Math.PI/180);
+    svg+=`<circle data-map-layer="station-buffer" cx="${x}" cy="${y}" r="${radius}" fill="none" stroke="#4b5c62" stroke-width="1.7" stroke-dasharray="8 5" stroke-opacity=".7"/>`;
+  });
   if((overview||!national)&&visible('boundary'))svg+=paths(g.district,'fill="none" stroke="#24242b" stroke-width="4.8" stroke-linejoin="round"');
   svg+='</g><g clip-path="url(#canvas-map)">';
-  if(national&&!overview&&visible("boundary"))svg+=paths(g.collection_extent,'fill="none" stroke="#55768d" stroke-width="2" stroke-dasharray="6 4"');
+  if(focusCircle()&&visible('boundary'))svg+=paths(g.analysis_boundary,'data-map-layer="analysis-radius" fill="none" stroke="#405965" stroke-width="2"');
+  else if(national&&!overview&&visible("boundary"))svg+=paths(g.collection_extent,'fill="none" stroke="#55768d" stroke-width="2" stroke-dasharray="6 4"');
   const markers=[];
   S.candidates.forEach((candidate,i)=>{
     const id=idOf(candidate),index=S.selected.indexOf(id),selected=index>=0;
@@ -626,10 +712,10 @@ function mapSVG(){
     svg+=text(lx,48,(r.verified?"강건 고정":"강건 탐색")+" · "+(CONDITION_NAMES[p.condition]||"평상시")+" "+fmt(p.threshold_min??r.threshold_min??10)+"분",17,700);
     svg+=text(lx,75,worstCoverageLabel(r.demand_mode)+' '+fmt(r.worst_weighted_coverage_pct,2)+'%',14);
   }
-  const socialName=S.countyClasses?.size?'시군구 고령·장애':features(g.dongs).some(f=>num(f.properties?.welfare_pct)!==null)?'고령·장애·수급':'고령·장애';
-  if(both){svg+=text(lx+cell*1.5,ly-38,socialName+' 상대지표',16,700,'middle','#25232d');for(let y=0;y<3;y++)for(let x=0;x<3;x++)svg+=`<rect x="${lx+x*cell}" y="${ly+(2-y)*cell}" width="${cell}" height="${cell}" fill="${BIVARIATE[y][x]}" stroke="white" stroke-width="2"/>`;['높음','중간','낮음'].forEach((label,i)=>svg+=text(lx-12,ly+(i+.5)*cell+5,label,13,400,'end'));['낮음','중간','높음'].forEach((label,i)=>svg+=text(lx+(i+.5)*cell,ly+3*cell+24,label,13,400,'middle'));svg+=text(lx+cell*1.5,ly+3*cell+61,'주택가격',16,700,'middle','#25232d');ly+=3*cell+110;}
-  else if(social&&(classes.size||S.countyClasses?.size)){
-    svg+=text(lx,ly,socialName+' 상대지표',16,700);
+  if(both){svg+=text(lx+cell*1.5,ly-38,labels.social+' 상대지표',16,700,'middle','#25232d');if(labels.reference)svg+=text(lx+cell*1.5,ly-15,labels.reference,12,400,'middle');for(let y=0;y<3;y++)for(let x=0;x<3;x++)svg+=`<rect x="${lx+x*cell}" y="${ly+(2-y)*cell}" width="${cell}" height="${cell}" fill="${BIVARIATE[y][x]}" stroke="white" stroke-width="2"/>`;['높음','중간','낮음'].forEach((label,i)=>svg+=text(lx-12,ly+(i+.5)*cell+5,label,13,400,'end'));['낮음','중간','높음'].forEach((label,i)=>svg+=text(lx+(i+.5)*cell,ly+3*cell+24,label,13,400,'middle'));svg+=text(lx+cell*1.5,ly+3*cell+61,'주택가격',16,700,'middle','#25232d');ly+=3*cell+110;}
+  else if(social){
+    svg+=text(lx,ly,labels.social+' 상대지표',16,700);
+    if(labels.reference){ly+=20;svg+=text(lx,ly,labels.reference,12);}
     ly+=35;
     ['#e4dced','#b69bd0','#7b5b9d'].forEach((color,i)=>{
       svg+='<rect x="'+(lx+i*cell)+'" y="'+ly+'" width="'+cell+'" height="35" fill="'+color+'" stroke="white"/>';
@@ -637,7 +723,16 @@ function mapSVG(){
     });
     ly+=95;
   }
-  if(price){svg+=text(lx,ly,national?'시군구 아파트 가격 · 만원/㎡':'가격 · 만원/㎡',15,700);ly+=30;['낮음 <1,400','중간 1,400~1,800','높음 ≥1,800'].forEach(label=>{svg+=text(lx,ly,label,14);ly+=26;});ly+=24;}
+  if(price){
+    svg+=text(lx,ly,labels.price+' · 만원/㎡',15,700);
+    ly+=30;
+    priceLegendRanges().forEach(label=>{svg+=text(lx,ly,label,14);ly+=26;});
+    if(S.mapThematic?.price_units?.includes('legal_dong')){
+      svg+=`<rect x="${lx}" y="${ly-13}" width="15" height="15" fill="#f6f6f6" stroke="#a39e99" stroke-dasharray="3 3"/>`+text(lx+24,ly,'동별 지표 미확보',13);
+      ly+=25;
+    }
+    ly+=19;
+  }
   if(visible('terrain')&&features(g.terrain).length){
     svg+=text(lx,ly,'지형 경사'+(gridSize()?' · '+fmt(gridSize())+'m 격자':' · °'),15,700);
     ly+=33;
@@ -647,9 +742,13 @@ function mapSVG(){
     });
     ly+=15;
   }
-  if($('layer-buffers').checked&&(features(g.station_buffers).length||features(g.stations).length)){svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#4b5c62" stroke-width="2" stroke-dasharray="8 5"/>`+text(lx+65,ly+5,'역 '+$('buffer-radius').value+'m',14);ly+=48;}
+  if(visible('buffers')&&stationBufferPoints(g).length){svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#4b5c62" stroke-width="2" stroke-dasharray="8 5"/>`+text(lx+65,ly+5,'역 '+$('buffer-radius').value+'m',14);ly+=48;}
   if(overview&&visible('boundary')){
     svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#546d7b" stroke-width="1.6" stroke-dasharray="6 4"/>`+text(lx+65,ly+5,'도로망 수집 범위',14);
+    ly+=38;
+  }
+  if(focusCircle()&&visible('boundary')){
+    svg+=`<path d="M${lx} ${ly}h50" fill="none" stroke="#405965" stroke-width="2"/>`+text(lx+65,ly+5,'분석 반경 · 원 밖 경사',14);
     ly+=38;
   }
   if(sites.length){
@@ -803,11 +902,13 @@ function loadOverview(){
    const overview=await request('/api/areas/'+encodeURIComponent(S.areaId)+'/overview',{signal:controller.signal});
    if(S.data!==data)return;
    if(!features(overview.layers?.district).length||!Array.isArray(overview.bounds)){S.overviewUnavailable=true;return;}
-   const terrainWasAvailable=!$('layer-terrain').disabled;
+   const keys=['terrain','social','prices'];
+   const unavailable=keys.filter(key=>$('layer-'+key).disabled);
    S.overview=overview;
    if(S.analysisMode&&S.mapScope==='district'){
     redrawScope(true);
-    if(!terrainWasAvailable&&!$('layer-terrain').disabled){$('layer-terrain').checked=true;applyLayers();renderLegend();}
+    unavailable.forEach(key=>{const layer=$('layer-'+key);if(!layer.disabled)layer.checked=true;});
+    applyLayers();renderLegend();
    }
   }catch(error){
    if(error.name!=='AbortError'&&S.data===data)S.overviewUnavailable=true;
@@ -831,7 +932,7 @@ function setViewMode(mode,fit=false){
   const thematic=mode==='analysis';
   const defaults={basemap:mode==='basemap',roads:mode==='basemap',buildings:mode==='basemap',landmarks:mode==='basemap',candidates:false,
    terrain:mode==='analysis'&&features(mapGeometry().terrain).length>0,buffers:mode==='analysis',boundary:true,
-   stations:mode==='basemap',social:thematic&&socialLayerAvailable(),prices:thematic&&S.availability.prices};
+   stations:mode==='basemap',social:thematic&&socialLayerAvailable(),prices:thematic&&priceLayerAvailable()};
   for(const key of VIEW_LAYER_KEYS){const input=$('layer-'+key);input.checked=!input.disabled&&!!(S.viewLayers[mode]?.[key]??defaults[key]);}
   S.initialView=true;
  }

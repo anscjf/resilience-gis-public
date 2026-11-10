@@ -183,7 +183,7 @@ jobs:
           docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
           test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false
 
-      - name: Verify Seocho district map and separate analysis extent
+      - name: Verify neighborhood themes and separate analysis extent
         run: |
           python3 - <<'PY'
           import json
@@ -202,6 +202,21 @@ jobs:
           assert district['layers']['prices']['features'][0]['properties']['price_per_m2_manwon'] >= 1800
           assert local['terrain_coverage']['observed_grid_cells'] == 625
           assert district['bounds'] != local['collection_bounds']
+          assert district['map_thematic']['social_reference_counts']['11650']['observed'] == 17
+          assert district['map_thematic']['price_scope'] == 'within_county'
+          observed = [f['properties'] for f in district['layers']['map_bivariate']['features']
+                      if f['properties']['price_class'] is not None and f['properties']['social_class'] is not None]
+          assert len({(p['social_class'], p['price_class']) for p in observed}) >= 6
+          assert all(p['price_n_transactions'] >= 30 for p in observed)
+          for area_id in ('area_4c43b50925db', 'area_9c21b603a533', 'area_766294b41fbc'):
+              url = 'http://127.0.0.1:17860/api/areas/' + area_id + '/overview'
+              with urllib.request.urlopen(url, timeout=120) as response:
+                  regional = json.load(response)
+              assert regional['scope'] == 'district'
+              assert regional['terrain_coverage']['coverage_pct'] == 100
+              assert 'administrative_dong_age' in regional['map_thematic']['social_units']
+              assert 'legal_dong' in regional['map_thematic']['price_units']
+              assert regional['layers']['map_bivariate']['features']
           PY
 
       - name: Show container logs on failure

@@ -60,6 +60,8 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden}body{display:grid;grid
 .site-address>span>span,.site-address small{display:block;color:#607a8c;overflow-wrap:anywhere}
 .site-address small{font-variant-numeric:tabular-nums;font-size:9px}
 .map-scope-caption{margin:0 0 12px;color:#344956;font-size:11px;font-weight:700}
+.legend-support .missing-thematic{width:12px;height:12px;border:1px dashed #a39e99;border-radius:0;background:#f6f6f6}
+.legend-support .analysis-circle-line{width:15px;height:0;border-top:2px solid #405965;border-radius:0}
 .analysis-mode #map[data-scope="district"] ~ .map-legend .site-address-list{max-height:250px}
 .canvas-actions #fit-analysis[aria-pressed="true"],.canvas-actions #fit-collection[aria-pressed="true"]{color:#244964;font-weight:700}
 #fit-collection[hidden]{display:none}

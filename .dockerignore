@@ -10,6 +10,7 @@
 !national_gis.py
 !national_stats.py
 !housing_prices.py
+!neighborhood_layers.py
 !area_service.py
 !region_search.py
 !gis_layers.py
@@ -49,6 +50,7 @@
 **/*.docx
 **/*.pptx
 **/*.zip
+!data/national_stats/kr_legal_prices_2025.zip
 **/*.7z
 **/*.log
 data/geocoding
