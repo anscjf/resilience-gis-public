@@ -192,9 +192,13 @@ jobs:
               print(json.dumps({'area_id': area_id, 'hubs': count, 'search': evidence}))
 
           price = optimize(area_id='area_8d1931e7ccf7', hub_count=5)
-          assert price['price_weight_basis']['source_granularity'] == 'county'
+          assert price['price_weight_basis']['source_granularity'] == 'legal_dong'
           assert price['price_weight_basis']['distinguishes_candidates']
           assert price['effective_weights']['price'] > 0
+          priority = price['demand_weight_basis']['priority']
+          assert priority['weighted_origin_count'] == 14
+          assert priority['multiplier'] == 2
+          assert 0 <= price['coverage_metrics']['covered_priority_origin_count'] <= priority['weighted_origin_count']
           PY
           docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
           test "$(docker inspect --format '{{.State.OOMKilled}}' resilience-gis-ci)" = false

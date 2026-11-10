@@ -9,7 +9,7 @@ from statistics import quantiles
 from zipfile import ZipFile
 
 from shapely import make_valid
-from shapely.geometry import mapping, shape
+from shapely.geometry import Point, mapping, shape
 from shapely.ops import unary_union
 
 
@@ -41,7 +41,7 @@ def _rank(values, value):
     return (bisect_left(values, value) + bisect_right(values, value)) / (2 * len(values))
 
 
-def _social_by_code(records, codes, year, *, age_only=False):
+def _social_by_code(records, codes, year, *, reference_period=None, age_only=False):
     fields = ("elderly_pct",) if age_only else ("elderly_pct", "disability_pct")
     matches = {str(row["adm_code"]): row for row in records if str(row.get("adm_code")) in codes
                and all(row.get(field) is not None for field in fields)}
@@ -55,7 +55,7 @@ def _social_by_code(records, codes, year, *, age_only=False):
     return {
         code: {**{field: row[field] for field in fields},
                "social_class": bisect_left([low, high], scores[code]),
-               "social_year": year, "social_unit": unit}
+               "social_year": year, "social_reference_period": reference_period, "social_unit": unit}
         for code, row in matches.items()
     }
 
@@ -134,9 +134,11 @@ def enrich_neighborhood_map(layers, mask, admin, data_dir: Path):
         district = _clipped(shape(feature["geometry"]), mask)
         if not district.area:
             continue
-        social_rows = _social_by_code(social.get("records", []), codes, social_year)
+        social_rows = _social_by_code(social.get("records", []), codes, social_year,
+                                      reference_period=social_metadata.get("reference_period"))
         if not social_rows:
-            social_rows = _social_by_code(ages.get("records", []), codes, age_year, age_only=True)
+            social_rows = _social_by_code(ages.get("records", []), codes, age_year,
+                                          reference_period=age_metadata.get("reference_period"), age_only=True)
         legal_features = prices_by_code.get(mois, [])
         price_rows = [f["properties"] for f in legal_features]
         values = [p["price_per_m2_manwon"] for p in price_rows if p.get("price_per_m2_manwon") is not None
@@ -213,3 +215,25 @@ def enrich_neighborhood_map(layers, mask, admin, data_dir: Path):
         "age_sources": [age_metadata] if "administrative_dong_age" in social_units else [],
         "price_source": price_metadata if any(p["price_unit"] == "legal_dong" for p in price_props) else None,
     }
+
+
+def link_neighborhood_points(layers, *collections):
+    """Link observed map units to exact point locations, leaving overlaps unknown."""
+    social = [(shape(feature["geometry"]), feature["properties"])
+              for feature in layers.get("map_social", {}).get("features", [])
+              if feature["properties"]["social_unit"] in {"administrative_dong", "administrative_dong_age"}]
+    prices = [(shape(feature["geometry"]), feature["properties"])
+              for feature in layers.get("map_prices", {}).get("features", [])
+              if feature["properties"]["price_unit"] == "legal_dong"]
+    for collection in collections:
+        for point in collection:
+            location = Point(point["lon"], point["lat"])
+            local = {"assignment": "unique_polygon_covers"}
+            matched_social = [props for polygon, props in social if polygon.covers(location)]
+            if len(matched_social) == 1 and matched_social[0]["adm_code"] == point.get("adm_cd2"):
+                local["social"] = matched_social[0]
+            matched_prices = [props for polygon, props in prices if polygon.covers(location)]
+            if len(matched_prices) == 1 and matched_prices[0]["price_class"] is not None:
+                local["price"] = matched_prices[0]
+            if len(local) > 1:
+                point["neighborhood_context"] = local

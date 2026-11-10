@@ -252,6 +252,9 @@ class PlanningService:
                     'sample_coverage_pct': 100 * float(covered.mean()),
                     'weighted_coverage_pct': 100 * float((covered * weights).sum()) / weight_total,
                 }
+                if context.get('demand_weight_basis', {}).get('priority'):
+                    scenarios[condition]['covered_priority_origin_count'] = int(
+                        (covered & context['priority_origins']).sum())
             worst = min(value['weighted_coverage_pct'] for value in scenarios.values())
             return {'id': row_id, 'name': name, 'selected_ids': [candidate_ids[i] for i in columns],
                     'scenarios': scenarios, 'worst_weighted_coverage_pct': worst,
@@ -361,6 +364,9 @@ class PlanningService:
         if total <= 0:
             raise NoObservedCriteriaError('확보된 자료의 평가 비중을 한 항목 이상 설정하세요.')
         c['weights'] = {key: value / total for key, value in active.items()}
+        priority = c['demand_weight_basis'].get('priority')
+        if priority:
+            priority['used_in_objective'] = bool(priority['weighted_origin_count'] and (active['demand'] or active['access_gap']))
         for key in KEYS:
             c['criterion_availability'][key].update(available=key not in c['excluded_criteria'],
                 used=active[key] > 0, effective_weight=c['weights'][key], requested_weight=requested_weights[key],
@@ -419,6 +425,9 @@ class PlanningService:
                           'candidate_id': candidate['id'] if path else None, 'travel_time_min': time_min,
                           'network_distance_m': distance_m, 'population': None,
                           'transit_time_min': _finite(transit_times.get(demand['node_id']))}
+            if priority:
+                properties.update(priority_weighted=bool(c['priority_origins'][i]),
+                                  sample_weight=float(c['demand_weights'][i]))
             origin_features.append({'type': 'Feature', 'geometry': {'type': 'Point',
                 'coordinates': [demand['lon'], demand['lat']]}, 'properties': properties})
             if covered[i] and path:
@@ -455,7 +464,9 @@ class PlanningService:
         if not search['verified']:
             assumptions.append('조합이 50,000개를 넘어 순차 추가 후 한 자리씩 교체하여 개선한 탐색 결과다.')
         if c['demand_mode'] == 'county_weighted':
-            assumptions.append('같은 연도와 출처의 시군구 지표로 표본을 가중하며, 같은 시군구의 표본에는 동일한 배율을 적용한다.')
+            assumptions.append('같은 연도와 출처의 시군구 지표로 기본 사회가중치를 계산한다.')
+        if priority and priority['used_in_objective']:
+            assumptions.append('관측된 행정동 사회지표가 높고 관측된 법정동 가격이 낮은 구역의 출발점에는 기존 표본 가중치를 2배로 적용한다. 행정동에 고령자료만 있는 곳의 사회지표는 고령 비율이다.')
         if robust is not None:
             validation.update(objective=robust['objective'], conditions=robust['conditions'],
                               tied_best_count=robust['tied_best_count'])
@@ -481,7 +492,8 @@ class PlanningService:
                 'outside_threshold_sample_points': int((np.isfinite(nearest) & ~covered).sum()),
                 'timed_covered_sample_points': len(assigned_times),
                 'mean_covered_time_min': float(np.mean(assigned_times)) if assigned_times else None,
-                'mean_covered_network_distance_m': float(np.mean(assigned_lengths)) if assigned_lengths else None},
+                'mean_covered_network_distance_m': float(np.mean(assigned_lengths)) if assigned_lengths else None,
+                **({'covered_priority_origin_count': int((covered & c['priority_origins']).sum())} if priority else {})},
             'summary': f'{m}개 후보 중 {k}개 · 출발 표본 {len(demands)}개 중 {int(covered.sum())}개 · {threshold:g}{"분" if unit == "min" else "m"}',
             'method': {'algorithm': search['algorithm'], 'unit': unit, 'selection_strategy': strategy,
                 'scope': ('세 기후조건을 고려한 연중 고정 강건입지' if is_robust
@@ -535,7 +547,7 @@ class PlanningService:
                        ('수요 우선', dict(demand=.7, access_gap=.15, slope=.1, price=.05, vehicle=0)),
                        ('교통 공백 우선', dict(demand=.3, access_gap=.5, slope=.15, price=.05, vehicle=0)),
                        ('저경사 우선', dict(demand=.3, access_gap=.2, slope=.45, price=.05, vehicle=0)),
-                       ('가격 제외', dict(demand=.4, access_gap=.3, slope=.2, price=0, vehicle=0))]
+                       ('거점 가격 항목 제외', dict(demand=.4, access_gap=.3, slope=.2, price=0, vehicle=0))]
             sensitivity = []
             for name, weights in presets:
                 result = self._optimize(gis, ai, {**base, 'weights': weights})

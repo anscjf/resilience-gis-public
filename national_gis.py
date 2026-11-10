@@ -30,7 +30,7 @@ from shapely.ops import transform as geometry_transform, unary_union
 
 from gis_engine import GISEngine
 from gis_layers import enrich_analysis_layers
-from neighborhood_layers import enrich_neighborhood_map
+from neighborhood_layers import enrich_neighborhood_map, link_neighborhood_points
 from urban_support_data import dem_gradients, sample_terrain_aspect
 
 
@@ -231,6 +231,9 @@ class NationalGISManager:
                     self.data_dir.parent / "national_stats")
                 if map_thematic:
                     bootstrap["map_thematic"] = map_thematic
+                    link_neighborhood_points(
+                        bootstrap["layers"], engine._context["candidates"], engine._context["demand_points"],
+                        bootstrap["candidates"], bootstrap["hubs"], bootstrap.get("demand_points", []))
                 self._enrich_support(engine, extent)
                 enrich_analysis_layers(bootstrap)
                 self._engines[area_id] = engine

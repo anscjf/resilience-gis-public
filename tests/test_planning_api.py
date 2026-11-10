@@ -171,29 +171,30 @@ class PlanningAPIContractTests(unittest.TestCase):
         self.assertEqual(len(set(result['selected_ids'])), 5)
         self.assertEqual(result['selected_ids'], fixed['rows'][-1]['selected_ids'])
         self.assertTrue(all(37.7 < row['lat'] < 38 and 127.6 < row['lon'] < 127.9 for row in result['selected']))
-        self.assertEqual(fixed['demand_mode'], 'county_weighted')
-        self.assertEqual(fixed['demand_weight_basis']['source_granularity'], 'county')
-        self.assertEqual(fixed['demand_weight_basis']['reference_date'], '2025')
-        self.assertEqual(fixed['demand_weight_basis']['county_region_codes'], ['51110'])
-        self.assertFalse(fixed['demand_weight_basis']['distinguishes_origins'])
+        self.assertEqual(fixed['demand_mode'], 'neighborhood_weighted')
+        self.assertEqual(fixed['demand_weight_basis']['source_granularity'], 'administrative_dong_age')
+        self.assertEqual(fixed['demand_weight_basis']['reference_date'], '2026-09')
+        self.assertEqual(fixed['demand_weight_basis']['priority']['weighted_origin_count'], 0)
+        self.assertTrue(fixed['demand_weight_basis']['distinguishes_origins'])
 
     @unittest.skipUnless((ROOT / 'data/national/area_8d1931e7ccf7/bootstrap.json').exists(), 'Gwanak fixture not present')
-    def test_county_prices_are_evaluated_without_inserting_them_in_dong_metrics(self):
+    def test_complete_legal_dong_prices_and_joint_priority_are_evaluated(self):
         response = self.client.post('/api/optimize', json={'area_id': 'area_8d1931e7ccf7', 'hub_count': 5})
         self.assertEqual(response.status_code, 200, response.text[:200])
         result = response.json()
         basis = result['price_weight_basis']
-        self.assertEqual(basis['source_granularity'], 'county')
-        self.assertEqual(basis['county_region_codes'], ['11545', '11620'])
+        self.assertEqual(basis['source_granularity'], 'legal_dong')
+        self.assertEqual(basis['legal_dong_observed_candidate_count'], 28)
+        self.assertEqual(result['demand_weight_basis']['priority']['weighted_both_origin_count'], 14)
         self.assertTrue(basis['distinguishes_candidates'])
         self.assertGreater(result['effective_weights']['price'], 0)
         distinct_prices = {}
         for row in result['candidates']:
-            self.assertIsNone(row['metrics']['price_per_m2_manwon'])
-            official_price = row['regional_context']['indicators']['price_per_m2_manwon']['value']
+            official_price = row['neighborhood_context']['price']['price_per_m2_manwon']
+            self.assertEqual(row['metrics']['price_per_m2_manwon'], official_price)
             score = row['normalized_scores']['price']
             self.assertEqual(distinct_prices.setdefault(official_price, score), score)
-        low, high = sorted(distinct_prices)
+        low, *_, high = sorted(distinct_prices)
         self.assertGreater(distinct_prices[low], distinct_prices[high])
 
     @unittest.skipUnless((ROOT / 'data/national/area_766294b41fbc/bootstrap.json').exists(), 'Chuncheon fixture not present')

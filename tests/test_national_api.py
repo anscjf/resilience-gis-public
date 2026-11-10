@@ -80,12 +80,13 @@ class NationalAPIContractTests(unittest.TestCase):
         self.assertEqual(result.status_code,200,result.text[:300])
         data=result.json()
         self.assertEqual(data['effective_weights']['price'],0)
-        self.assertEqual(data['method']['demand_mode'],'unweighted_fallback')
+        self.assertEqual(data['method']['demand_mode'],'neighborhood_priority')
+        self.assertEqual(data['demand_weight_basis']['priority']['weighted_age_only_origin_count'], 2)
+        self.assertEqual(data['price_weight_basis']['legal_dong_observed_candidate_count'], 25)
         selected=data['selected'][0]
         self.assertTrue(35.0<selected['lat']<35.3)
         self.assertTrue(128.9<selected['lon']<129.2)
-        self.assertIsNone(selected['metrics'].get('older_rate_pct'))
-        self.assertIsNone(selected['metrics'].get('price_per_m2_manwon'))
+        self.assertIsNone(selected['metrics'].get('registered_disability_rate_pct'))
 
 
 class GeocodingCacheTests(unittest.TestCase):
