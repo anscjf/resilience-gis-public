@@ -51,6 +51,7 @@
 **/*.pptx
 **/*.zip
 !data/national_stats/kr_legal_prices_2025.zip
+!data/national/admin/HangJeongDong_ver20261001.zip
 **/*.7z
 **/*.log
 data/geocoding

@@ -60,6 +60,22 @@ jobs:
               raise SystemExit('GIS engines did not become ready within 300 seconds')
           PY
 
+      - name: Verify cold neighborhood map load
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.request
+
+          base = 'http://127.0.0.1:17860/api/areas/area_01df0be2f4a3'
+          for url, key in [(base, 'bootstrap'), (base + '/overview', None)]:
+              with urllib.request.urlopen(url, timeout=90) as response:
+                  payload = json.load(response)
+              layers = (payload[key] if key else payload)['layers']
+              assert layers['map_bivariate']['features']
+          PY
+          docker stats --no-stream --format '{{.MemUsage}} / {{.CPUPerc}}' resilience-gis-ci
+          docker exec resilience-gis-ci sh -c 'test ! -r /sys/fs/cgroup/memory.peak || cat /sys/fs/cgroup/memory.peak'
+
       - name: Verify unprivileged runtime and one-hub analysis
         run: |
           docker exec resilience-gis-ci python -c 'import os; assert os.geteuid() == 1000'

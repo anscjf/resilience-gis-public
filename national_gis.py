@@ -16,6 +16,7 @@ import pickle
 import threading
 import time
 import xml.etree.ElementTree as ET
+from zipfile import ZipFile
 
 import networkx as nx
 import numpy as np
@@ -36,6 +37,7 @@ from urban_support_data import dem_gradients, sample_terrain_aspect
 VERSION = "national-actual-osm-v2"
 ADMIN_VERSION = "exact-admin-join-v4"
 ADMIN_FILENAME = "HangJeongDong_ver20261001.geojson"
+ADMIN_ARCHIVE = "HangJeongDong_ver20261001.zip"
 OVERVIEW_VERSION = "district-terrain-v1"
 OVERVIEW_MAX_CELLS = 12_000
 OVERVIEW_MAX_TILES = 16
@@ -171,6 +173,7 @@ class NationalGISEngine(GISEngine):
     def __init__(self, data_dir):
         super().__init__(data_dir)
         self.transform = TO_XY
+        self.admin_frame = None
 
     def analyze(self, payload):
         if not self._destinations:
@@ -195,7 +198,6 @@ class NationalGISManager:
         self._engines = {}
         self._lock = threading.RLock()
         self._overview_lock = threading.Lock()
-        self._admin = None
 
     def _cache_folder(self, area_id):
         for directory in self.cache_dirs:
@@ -225,7 +227,7 @@ class NationalGISManager:
                 self._enrich_administration(engine, extent)
                 theme_extent = shape(bootstrap["layers"]["analysis_boundary"]["features"][0]["geometry"])
                 map_thematic = enrich_neighborhood_map(
-                    bootstrap["layers"], theme_extent, self._admin,
+                    bootstrap["layers"], theme_extent, engine.admin_frame,
                     self.data_dir.parent / "national_stats")
                 if map_thematic:
                     bootstrap["map_thematic"] = map_thematic
@@ -286,26 +288,44 @@ class NationalGISManager:
         bootstrap["collection_bounds"] = bootstrap["bounds"]
         return extent
 
+    def _read_admin(self, extent):
+        import geopandas as gpd
+
+        archive = next((directory / "admin" / ADMIN_ARCHIVE for directory in self.cache_dirs
+                        if (directory / "admin" / ADMIN_ARCHIVE).is_file()), None)
+        if archive:
+            west, south, east, north = extent.bounds
+            with ZipFile(archive) as bundle:
+                manifest = json.loads(bundle.read("index.json"))
+                features = []
+                for code, (xmin, ymin, xmax, ymax) in manifest["bounds"].items():
+                    if xmin <= east and xmax >= west and ymin <= north and ymax >= south:
+                        features.extend(json.loads(bundle.read(f"{code}.geojson"))["features"])
+            if not features:
+                raise ValueError("수집범위와 겹치는 행정동이 없습니다.")
+            return gpd.GeoDataFrame.from_features(features, crs=manifest["crs"])
+
+        path = next((directory / "admin" / ADMIN_FILENAME for directory in self.cache_dirs
+                     if (directory / "admin" / ADMIN_FILENAME).is_file()), None)
+        if path is None:
+            raise FileNotFoundError("전국 행정동 경계 원자료 미확보")
+        return gpd.read_file(path).to_crs(4326)
+
     def _enrich_administration(self, engine, extent):
         """Use exact polygon containment; county statistics remain county context."""
-        import geopandas as gpd
         bootstrap,context=engine._bootstrap,engine._context
         layers = bootstrap["layers"]
         for key in ("district", "dongs"):
             layers[key] = fc(feature for feature in layers.get(key, fc())["features"]
                              if feature["properties"].get("kind") == "administrative_boundary")
         try:
-            if self._admin is None:
-                path = next((directory / "admin" / ADMIN_FILENAME for directory in self.cache_dirs
-                             if (directory / "admin" / ADMIN_FILENAME).is_file()), None)
-                if path is None:
-                    raise FileNotFoundError("전국 행정동 경계 원자료 미확보")
-                self._admin=gpd.read_file(path).to_crs(4326)
-            admin=self._admin
             extent_ll=geometry_transform(TO_LL.transform,extent)
+            admin=self._read_admin(extent_ll)
             indices=admin.sindex.query(extent_ll,predicate="intersects")
             selected=admin.iloc[sorted(set(int(i) for i in indices))]
             counties = {str(v) for v in selected["sgg"]}
+            admin = admin[admin["sgg"].astype(str).isin(counties)]
+            engine.admin_frame = admin
             county_rows = {code: admin[admin["sgg"].astype(str) == code] for code in counties}
             regional={};lookup=None
             try:
@@ -699,11 +719,12 @@ class NationalGISManager:
             county_code = county["properties"].get("county_code")
             extent = geometry_transform(TO_XY.transform, district)
             payload = self._district_terrain(county_code, extent)
-        if primary and self._admin is not None:
+        admin = engine.admin_frame
+        if primary and admin is not None:
             scope = "district"
             mask = district
             dongs = []
-            for row in self._admin[self._admin["sgg"].astype(str) == str(county_code)].itertuples(index=False):
+            for row in admin[admin["sgg"].astype(str) == str(county_code)].itertuples(index=False):
                 name = str(row.adm_nm)
                 dongs.append(feat(mapping(row.geometry), {"name": name.rsplit(" ", 1)[-1], "adm_full_name": name,
                              "adm_cd": str(row.adm_cd), "adm_cd2": str(row.adm_cd2), "county_code": str(county_code),
@@ -758,7 +779,7 @@ class NationalGISManager:
         display_layers = {"district": fc(district_features), "dongs": fc(dongs), "prices": fc(prices),
                           "terrain": payload["terrain"], "terrain_missing": payload["terrain_missing"]}
         map_thematic = enrich_neighborhood_map(
-            display_layers, mask, self._admin, self.data_dir.parent / "national_stats")
+            display_layers, mask, admin, self.data_dir.parent / "national_stats")
         return {"name": name, "bounds": [[south, west], [north, east]], "scope": scope,
                 "terrain_grid_m": payload["terrain_coverage"].get("grid_size_m", 100),
                 "terrain_coverage": payload["terrain_coverage"],
