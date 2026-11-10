@@ -6,6 +6,8 @@ County totals are contextual statistics, not the population of an arbitrary AOI.
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
 import copy
 import json
 from pathlib import Path
@@ -36,6 +38,27 @@ def _normalized(value: Any) -> str:
     return re.sub(r"[\s,]+", "", text)
 
 
+def _map_social_classes(records: list[dict]) -> dict:
+    """Classify both observed rates against the same nationwide year."""
+    groups = defaultdict(list)
+    for row in records:
+        older = row.get("older_rate_pct")
+        disability = row.get("registered_disability_rate_pct")
+        if older is not None and disability is not None:
+            groups[row["year"]].append((str(row["region_code"]), older, disability))
+    result = {}
+    for rows in groups.values():
+        if len(rows) < 3:
+            continue
+        older_values = sorted(row[1] for row in rows)
+        disability_values = sorted(row[2] for row in rows)
+        for code, older, disability in rows:
+            rank_sum = (bisect_left(older_values, older) + bisect_right(older_values, older)
+                        + bisect_left(disability_values, disability) + bisect_right(disability_values, disability))
+            result[code] = min(2, 3 * rank_sum // (4 * len(rows)))
+    return result
+
+
 class NationalStatsStore:
     def __init__(self, data_dir: str | Path | None = None):
         directory = Path(data_dir) if data_dir is not None else DATA_DIR
@@ -44,6 +67,7 @@ class NationalStatsStore:
             "records": [], "sources": [], "limitations": ["공식 통계 캐시 파일이 없습니다."]}
         self.records = self.snapshot.get("records", [])
         self.by_code = {str(row["region_code"]): row for row in self.records}
+        self.map_social_classes = _map_social_classes(self.records)
         self.county_prices = load_county_prices(path.parent, str(self.snapshot.get("reference_year", "2025")))
 
     def _resolve(self, region_name: str | None, region_code: str | None) -> tuple[dict | None, list[dict], str]:
@@ -130,6 +154,7 @@ class NationalStatsStore:
             "requested_region_name": region_name, "requested_region_code": region_code,
             "year": row["year"] if row else None,
             "granularity": "시군구 집계(일반구 포함)" if row else None,
+            "map_social_class": self.map_social_classes.get(str(row["region_code"])) if row else None,
             "metrics": metrics, "indicators": indicators, "missing": missing,
             "missing_reasons": reasons, "sources": sources if row else [],
             "resolution": resolution, "alternatives": alternatives,

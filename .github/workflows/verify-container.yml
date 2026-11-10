@@ -198,6 +198,8 @@ jobs:
           assert len(district['layers']['dongs']['features']) == 18
           assert district['terrain_grid_m'] == 100
           assert district['terrain_coverage']['observed_grid_cells'] == 4987
+          assert district['layers']['district']['features'][0]['properties']['regional_context']['map_social_class'] == 0
+          assert district['layers']['prices']['features'][0]['properties']['price_per_m2_manwon'] >= 1800
           assert local['terrain_coverage']['observed_grid_cells'] == 625
           assert district['bounds'] != local['collection_bounds']
           PY
