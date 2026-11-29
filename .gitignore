@@ -7,3 +7,7 @@ __pycache__/
 *.pem
 *.key
 *.log
+
+# Local geocoding responses and raw GIS downloads
+/data/geocoding/
+/data/national/*/raw/
